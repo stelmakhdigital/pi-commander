@@ -119,6 +119,22 @@ assert.ok(
 assert.throws(() => applyTemplate("basic", proj), /task\.md/, "templates: повторное применение отклонено (task.md уже есть)");
 assert.throws(() => applyTemplate("../templates", proj), /недопустимое имя/, "templates: выход за пределы templates/ запрещён");
 assert.throws(() => applyTemplate("no-such-template", proj), /не найден/, "templates: неизвестный шаблон");
+// каждый шаблон обязан нести три файла, которые ждут worker/judge (иначе цикл без spec-контракта)
+for (const t of listTemplates()) {
+	const files = applyTemplate(t, fs.mkdtempSync(path.join(os.tmpdir(), "commander-proj-t-"))).copied;
+	assert.ok(
+		["task.md", "worker_roles.md", "worker_prompt_addition.md"].every((f) => files.includes(f)),
+		`templates: ${t} должен содержать task.md, worker_roles.md, worker_prompt_addition.md`,
+	);
+}
+// spec каждого шаблона судье чем сверять: раздел «Критерии приёмки» обязателен
+for (const t of listTemplates()) {
+	assert.ok(
+		fs.readFileSync(path.join(TEMPLATES_DIR, t, "task.md"), "utf8").includes("## Критерии приёмки"),
+		`templates: ${t}/task.md без раздела «Критерии приёмки»`,
+	);
+}
+
 
 // rpc: JSONL-фрейминг — запись может прийти разрезанной по chunk'ам и посреди
 // UTF-8-символа; терялись события (watchdog не видел agent_settled)
