@@ -25,9 +25,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { findActiveTasks, parseSlices, readEscalation, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
+import { findActiveTasks, MAX_QA_PER_STAGE, parseSlices, readEscalation, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
 import { isRepo, statusSig } from "./git.ts";
-import { MAX_QA_PER_STAGE } from "./state.ts";
 
 /** Пороги (мс): дефолты. Переопределяются env PI_CMDER_* и конструктором Watchdog'а. */
 export const WD = {
@@ -110,7 +109,7 @@ export function markersFor(t: TaskState, a: Agent): Markers | null {
 	}
 	if (a.role === "planner")
 		return t.mode === "sliced" && t.round === 1
-			? { done: path.join(rd, "done-decompose") }
+			? { done: path.join(rd, "done-decompose"), artifact: path.join(rd, "slices.json") }
 			: { done: path.join(rd, "done-planner"), artifact: path.join(rd, "planner-decision.md") };
 	return { done: path.join(rd, "done-judge"), artifact: path.join(rd, "judge-verdict.json") };
 }
@@ -461,7 +460,7 @@ export class Watchdog {
 			a.role === "worker" && m.ask
 				? `1) работа выполнена — создай ${m.done}; 2) нужно решение архитектора — напиши вопросы в ${m.ask}; 3) продолжаешь работу — продолжай, но БЕЗ повторения одних и тех же действий.`
 				: a.role === "planner"
-				  ? `1) напиши решение в ${m.artifact} и создай ${m.done}; 2) не можешь продолжить — зафиксируй это в решении И всё равно создай ${m.done} (цикл остановится, человек посмотрит).`
+				  ? `1) запиши результат этапа в ${m.artifact} и создай ${m.done}; 2) не можешь продолжить — зафиксируй причину там же И всё равно создай ${m.done} (цикл остановится, человек посмотрит).`
 				  : `1) напиши валидный JSON в ${m.artifact} и создай ${m.done}; 2) не можешь оценить — verdict "blocked" с причиной в notes + ${m.done}.`;
 		return `[pipeline ${t.id} R${t.round} → ${a.role} ⚠ watchdog] ${mins} мин без нового прогресса (изменений в репо/артефактах не видно).${
 			settled ? " Твой turn уже завершён, но done-файла нет — pipeline ждёт его." : ""

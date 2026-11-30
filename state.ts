@@ -128,8 +128,9 @@ export function readState(cwd: string, id: string): TaskState | null {
 	}
 }
 
-const isActive = (s: TaskState) => s.stage === "worker" || s.stage === "planner" || s.stage === "judge";
-const isClaiming = (s: TaskState) => isActive(s) || s.stage === "queued";
+export const isActive = (s: TaskState) => s.stage === "worker" || s.stage === "planner" || s.stage === "judge";
+/** Претендует на агентов / может быть остановлена (active + очередь). */
+export const isClaiming = (s: TaskState) => isActive(s) || s.stage === "queued";
 
 /** Все состояния задач проекта (каталог T-*), в порядке создания. Один обход —
  *  остальные выборки это фильтры по нему. */
@@ -439,6 +440,12 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 			branchDelete(task.cwd, c.branch);
 		}
 	};
+	/** Abort обнаружен внутри тела цикла: уборка worktrees + сигнал — ровно один раз,
+	 *  иначе ранние return миновали хвост и worktrees/ветки утекали на диск. */
+	const stopAborted = (): void => {
+		cleanSlices();
+		notify(`[commander] ${task.id}: aborted (остановлен пользователем).`);
+	};
 
 	const sendStage = (agent: Agent, rd: string, briefName: string, content: string) => {
 		const bf = path.join(rd, briefName);
@@ -497,7 +504,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				const sf = path.join(rd, "slices.json");
 				const maxS = task.slice_count ?? 6;
 				const dr = await waitWhileAlive(() => parseSlices(sf, maxS) !== null, waitDeps(planner, `${task.id} decompose ${planner.name}`));
-				if (dr === "aborted") return;
+				if (dr === "aborted") return stopAborted();
 				if (dr === "escalated") { checkEsc(); return; }
 				if (dr !== "ok") return escalate(`planner не выдал валидный slices.json (${dr === "dead" ? `агент ${planner.name} умер` : "недопустимый формат: массив из 2..${maxS} объектов {name, scope, brief}"})`);
 				const slices = parseSlices(sf, maxS)!;
@@ -522,6 +529,8 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 					}),
 				);
 				if (checkEsc()) return;
+				// abort во время slice-работ: не эскалировать half-done и не мержить
+				if (aborted()) return stopAborted();
 				const failed = wr.filter((r) => !r.ok);
 				if (failed.length) return escalate(failed.map((r) => `слайс ${r.s.name}: ${r.fail ?? "worker не завершил этап"}`).join("; "));
 				// 3) commit worktree'ов + merge в основное дерево
@@ -545,7 +554,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				sendStage(worker, rd, "brief-worker.md", buildBrief(task, "worker"));
 				const w = await waitForStage(task, rd, deps, worker);
 				if (!w.ok) {
-					if (w.reason === "aborted") return;
+					if (w.reason === "aborted") return stopAborted();
 					if (w.reason === "escalated") { checkEsc(); return; }
 					const reasons: Record<string, string> = {
 						dead: `агент ${worker.name} (worker): мёртв (панель/процесс пропал)`,
@@ -561,7 +570,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 			//    judge — по spec+diff). Решение по раунду — после обоих.
 			setStage("judge");
 			const [pr, jr] = await Promise.all([plannerStage(), judgeStage()]);
-			if (aborted()) return;
+			if (aborted()) return stopAborted();
 			if (checkEsc()) return;
 			if (!jr.v) return escalate(jr.fail!);
 			const v = jr.v;
@@ -597,8 +606,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 	} finally {
 		for (const a of sliceAgents) deps.killAgent?.(a);
 	}
-	// abort: worktrees/ветки больше не нужны (при merge-конфликте — эскалация,
-	// она остаётся для ручного разрешения и сюда не доходит)
-	cleanSlices();
-	notify(`[commander] ${task.id}: aborted (остановлен пользователем).`);
+	// цикл вышел по !aborted(): остановка пользователем (при merge-конфликте —
+	// эскалация, она остаётся для ручного разрешения и сюда не доходит)
+	stopAborted();
 }

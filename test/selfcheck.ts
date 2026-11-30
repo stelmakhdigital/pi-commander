@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, requestEscalation, readEscalation, type Agent, type Issue, type TaskState } from "../state.ts";
-import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect } from "../watchdog.ts";
+import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
@@ -52,6 +52,14 @@ task.base_head = "abc123";
 const jbrief = buildBrief(task, "judge");
 assert.ok(jbrief.includes("round-2/done-judge") && jbrief.includes("git diff abc123"), "judge brief: diff от base_head");
 assert.ok(jbrief.includes("НЕ читаешь"), "judge brief: изоляция от процесса");
+
+// watchdog markers: у decompose-планера должен быть артефакт (slices.json) —
+// без него nudge пишет «запиши результат этапа в undefined»
+const plrA: Agent = { name: "p", role: "planner", surface: { kind: "tmux", target: "%1" } };
+const jdA: Agent = { name: "j", role: "judge", surface: { kind: "tmux", target: "%2" } };
+assert.ok(markersFor({ ...task, mode: "sliced", round: 1 }, plrA)?.artifact?.endsWith("slices.json"), "markers: decompose → slices.json");
+assert.ok(markersFor({ ...task, round: 1 }, plrA)?.artifact?.endsWith("planner-decision.md"), "markers: planner → planner-decision.md");
+assert.ok(markersFor({ ...task, round: 1 }, jdA)?.artifact?.endsWith("judge-verdict.json"), "markers: judge → judge-verdict.json");
 
 // normalizeAgent: миграция старого формата { pane } → surface
 const migrated = normalizeAgent({ name: "atlas", role: "worker", pane: "%12" });
@@ -344,7 +352,7 @@ try {
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.
 {
-	const { tickQueue } = await import("../scheduler.ts");
+	const { tickQueue, resolveAgents } = await import("../scheduler.ts");
 	const { saveRegistry } = await import("../registry.ts");
 	const scwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sched-"));
 	const mkTask = (id: string, agents: Record<string, string>) => {
@@ -382,6 +390,13 @@ try {
 		{ name: "sj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } },
 	] });
 	saveRegistry(scwd, reg3("sw"));
+	// один агент на несколько ролей — отказ (planner ∥ judge смешали бы промпты в одной панели)
+	{
+		const fakePool: import("../scheduler.ts").AgentPool = { ensure: () => {}, alive: () => true, sendTo: () => {}, spawnSliceWorker: async () => { throw new Error("—"); }, killAgent: () => {} };
+		const dup = resolveAgents(fakePool, scwd, { worker: "sw", planner: "sw", judge: "sj" });
+		assert.ok(dup.problems.some((p) => /несколько ролей/.test(p)), "resolveAgents: один агент на две роли — отказ");
+		assert.equal(resolveAgents(fakePool, scwd, { worker: "sw", planner: "sp", judge: "sj" }).problems.length, 0, "resolveAgents: разные агенты — ок");
+	}
 	mkTask("T-s1", { worker: "sw", planner: "sp", judge: "sj" });
 	const escalated: string[] = [];
 	const schedDeps = (pool: import("../scheduler.ts").AgentPool, launched: Set<string>) =>

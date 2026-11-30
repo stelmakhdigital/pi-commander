@@ -36,6 +36,7 @@ saveRegistry(cwd, {
 });
 mk("T-a", "worker");
 mk("T-q", "queued");
+mk("T-d", "done");
 
 const status = await out("pipeline_status", {});
 assert.ok(status.includes("T-a: stage=worker") && status.includes("мин в этапе"), "status: активная задача с возрастом этапа");
@@ -52,6 +53,10 @@ assert.ok((await out("pipeline_remove", { name: "j1" })).includes("пропущ�
 
 assert.ok((await out("pipeline_abort", { id: "T-a" })).includes("Aborted: T-a"), "abort: остановил задачу");
 assert.equal(readState(cwd, "T-a")?.stage, "aborted", "abort: stage=aborted на диске");
+// завершённую задачу abort по id не должен трогать: stopTask затёр бы итоговый stage
+assert.ok((await out("pipeline_abort", { id: "T-d" })).includes("не активна"), "abort: завершённую не трогаем");
+assert.equal(readState(cwd, "T-d")?.stage, "done", "abort: stage=done сохранён");
+assert.ok((await out("pipeline_abort", { id: "T-nope" })).includes("не найдена"), "abort: несуществующая задача");
 assert.ok((await out("pipeline_status", {})).includes("Активных нет"), "status: после abort активных нет");
 assert.ok(!(await out("pipeline_status", {})).includes("ждёт: w1"), "status: остановленная задача больше не держит агентов");
 

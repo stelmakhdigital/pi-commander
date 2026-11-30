@@ -79,13 +79,15 @@ assert.ok(notified.some((t) => t.includes("PASS за 2 раунд")), "notify: P
 const dir2 = path.join(cwd, "T-abort");
 fs.mkdirSync(path.join(dir2, "round-1"), { recursive: true });
 const t2: TaskState = { id: "T-abort", dir: dir2, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n2: string[] = [];
 const p2 = runTask(t2, {
 	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%9" } }],
-	sendTo: () => {}, alive: () => true, notify: () => {},
+	sendTo: () => {}, alive: () => true, notify: (t) => n2.push(t),
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «работает» (done-файла нет)
 fs.writeFileSync(path.join(dir2, ".abort"), "");
 await Promise.race([p2, new Promise((_, rej) => setTimeout(() => rej(new Error("abort не сработал")), 10_000))]);
+assert.ok(n2.some((t) => t.includes("T-abort") && t.includes("aborted")), "abort: цикл уведомил об остановке (и убрал worktrees)");
 console.log("e2e abort: OK");
 
 // watchdog-эскалация: .escalate-файл (пишет watchdog) останавливает крутящийся цикл,

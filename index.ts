@@ -19,6 +19,7 @@ import {
 	findActiveTasks,
 	findClaimingTasks,
 	findQueuedTasks,
+	isClaiming,
 	readState,
 	requestEscalation,
 	saveState,
@@ -36,19 +37,6 @@ import { applyTemplate, listTemplates } from "./templates.ts";
 
 export default function commander(pi: ExtensionAPI) {
 	const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: undefined });
-
-	/** Задачи, застрявшие в активной стадии из-за рестарта conductor'а → честная эскалация.
-	 *  Обязательно через requestEscalation (.escalate-файл): крутящийся zombie-runTask
-	 *  смотрит именно на файл, stage в state.json он затёр бы следующим setStage. */
-	try {
-		for (const t of findActiveTasks(process.cwd())) {
-			const note = "conductor перезапустился во время задачи — перезапусти (состояние: state.json)";
-			requestEscalation(t, note);
-			t.stage = "escalated";
-			t.notes = note;
-			saveState(t);
-		}
-	} catch {}
 
 	/** RPC-агенты живут в памяти сессии conductor'а (имена → процесс). */
 	const rpcAgents = new Map<string, RpcAgent>();
@@ -118,7 +106,7 @@ export default function commander(pi: ExtensionAPI) {
 		saveState(t);
 	};
 
-	/** Эскалация вне runTask (очередь и пр.): .escalate-файл + состояние + сигнал. */
+	/** Эскалация вне runTask (очередь, рестарт): .escalate-файл + состояние + сигнал. */
 	const escalateTask = (t: TaskState, reason: string): void => {
 		requestEscalation(t, reason);
 		t.stage = "escalated";
@@ -126,6 +114,15 @@ export default function commander(pi: ExtensionAPI) {
 		saveState(t);
 		notify(`[commander] ${t.id}: ESCALATION — ${reason}`);
 	};
+
+	/** Задачи, застрявшие в активной стадии из-за рестарта conductor'а → честная
+	 *  эскалация с уведомлением (иначе пользователь о них узнаёт только из pipeline_status).
+	 *  Обязательно через requestEscalation (.escalate-файл): крутящийся zombie-runTask
+	 *  старого инстанса смотрит именно на файл, stage он затёр бы следующим setStage. */
+	try {
+		for (const t of findActiveTasks(process.cwd()))
+			escalateTask(t, "conductor перезапустился во время задачи — перезапусти (состояние: state.json)");
+	} catch {}
 
 	/** Транспортный пул для планировщика/runTask: tmux + rpc-карта этой сессии. */
 	const pool: AgentPool = {
@@ -370,7 +367,7 @@ export default function commander(pi: ExtensionAPI) {
 		name: "pipeline_register",
 		label: "pipeline_register",
 		description:
-			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux (default): существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). Разрешено несколько агентов на роль (для параллельных задач).",
+			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux (default): существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
 		parameters: Type.Object({
 			name: Type.String({ description: "Имя агента" }),
 			role: Type.String({ description: "Роль: worker | planner | judge" }),
@@ -378,6 +375,7 @@ export default function commander(pi: ExtensionAPI) {
 			pane: Type.Optional(Type.String({ description: "tmux-панель, например %12" })),
 			model: Type.Optional(Type.String({ description: "модель (kind=rpc)" })),
 			cwd: Type.Optional(Type.String({ description: "рабочий каталог (kind=rpc; default: каталог проекта)" })),
+			yolo: Type.Optional(Type.Boolean({ description: "запустить pi с --yolo (kind=tmux-auto/split)" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
 			const cwd = ctx.cwd || process.cwd();
@@ -399,7 +397,8 @@ export default function commander(pi: ExtensionAPI) {
 				if (!source) return text("tmux-auto/split: pi не запущен внутри tmux (нет $TMUX_PANE). Возьми kind=tmux (свою панель) или kind=rpc.");
 				dropRpc(p.name);
 				try {
-					const pane = kind === "tmux-auto" ? createWindow(source, p.name, `pi '${boot}'`) : createPane(source, `pi '${boot}'`);
+					const cmd = `pi ${p.yolo ? "--yolo " : ""}'${boot}'`;
+					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
 				} catch (e) {
 					return text(`Не удалось открыть окно/панель: ${(e as Error).message}`);
@@ -530,8 +529,16 @@ export default function commander(pi: ExtensionAPI) {
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
 			const cwd = ctx.cwd || process.cwd();
-			const targets = p.id ? [readState(cwd, p.id)].filter((t): t is TaskState => !!t) : findClaimingTasks(cwd);
-			if (!targets.length) return text(p.id ? `Задача ${p.id} не найдена или не активна.` : "Активных задач нет.");
+			if (p.id) {
+				const t = readState(cwd, p.id);
+				if (!t) return text(`Задача ${p.id} не найдена.`);
+				// завершённую (done/escalated/aborted) не трогаем: stopTask затёр бы итоговый stage
+				if (!isClaiming(t)) return text(`Задача ${p.id} не активна (stage=${t.stage}) — останавливать нечего.`);
+				stopTask(t);
+				return text(`Aborted: ${t.id}. Агенты доделают текущий этап, цикл не продолжится.`);
+			}
+			const targets = findClaimingTasks(cwd);
+			if (!targets.length) return text("Активных задач нет.");
 			for (const t of targets) stopTask(t);
 			return text(`Aborted: ${targets.map((t) => t.id).join(", ")}. Агенты доделают текущий этап, цикл не продолжится.`);
 		},

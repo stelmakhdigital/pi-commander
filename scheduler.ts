@@ -45,6 +45,10 @@ export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: str
 		}
 		agents.push(a);
 	}
+	// один агент на несколько ролей: planner и judge работают параллельно и смешали
+	// бы промпты в одной панели/процессе — только с разными агентами на роли
+	if (!problems.length && new Set(agents.map((a) => a.name)).size < agents.length)
+		problems.push("один агент выбран на несколько ролей — нужен отдельный агент на каждую роль");
 	return { agents, problems };
 }
 
