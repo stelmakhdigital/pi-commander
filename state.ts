@@ -476,7 +476,9 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		const r = await waitWhileAlive(() => fs.existsSync(path.join(rd, "done-judge")), wv);
 		if (r !== "ok") return { fail: r === "aborted" ? "aborted" : `агент ${agent.name} (judge): мёртв` };
 		const vf = path.join(rd, "judge-verdict.json");
-		let v = parseVerdict(vf) ?? (await waitForVerdict(vf, wv));
+		// waitForVerdict сам проверяет файл на первом же полле — предварительный
+		// parseVerdict был только лишним чтением того же файла
+		let v = await waitForVerdict(vf, wv);
 		if (!v) {
 			// один запрос на переписывание, повторное ожидание
 			await sendTo(agent, `[pipeline ${task.id}] ${vf} невалидный JSON. Перезапиши по шаблону PROTOCOL.md §judge (verdict + issues).`);

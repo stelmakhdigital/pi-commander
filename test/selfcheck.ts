@@ -282,6 +282,33 @@ await sleepMs(5);
 await wdp.tick(wdcwd4, whooks4); // сигнатура уже была в окне → не прогресс → nudge
 assert.equal(sent4.length, 1, "ping-pong: то же содержимое — прогрессом не считается");
 
+// watchdog: tmp-файл atomicWrite (`state.json.<pid>.tmp`) — не прогресс агента:
+// иначе осиротевший tmp сбрасывал idle-отсчёт, и нюдж/эскалация не срабатывали никогда
+{
+	const sigBefore = await taskSignature({ ...wtask4 });
+	await sleepMs(5);
+	fs.writeFileSync(path.join(wdir4, "state.json.4242.tmp"), "{"); // осиротевшая запись между write и rename
+	assert.equal(await taskSignature({ ...wtask4 }), sigBefore, "watchdog: осиротевший .tmp не меняет сигнатуру");
+	fs.rmSync(path.join(wdir4, "state.json.4242.tmp"));
+}
+
+// watchdog: эскалация по устаревшему снимку не должна затирать уже готовую задачу
+// (между чтением задачи и записью — awaited git, в это окно задача может дойти до pass)
+{
+	const wdcwd6 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wd6-"));
+	const wdir6 = path.join(wdcwd6, ".pi", "pipeline", "T-stale");
+	fs.mkdirSync(path.join(wdir6, "round-1"), { recursive: true });
+	const stale: TaskState = { ...wtask, id: "T-stale", dir: wdir6, cwd: wdcwd6 };
+	fs.writeFileSync(path.join(wdir6, "state.json"), JSON.stringify({ ...stale, stage: "done" }));
+	const noted6: string[] = [];
+	(wd as any).escalate(stale, { ...whooks, notify: (t: string) => noted6.push(t) }, "тест");
+	assert.equal(readState(wdcwd6, "T-stale")?.stage, "done", "watchdog: завершённую задачу эскалация не затирает");
+	assert.equal(noted6.length, 0, "watchdog: ложного WATCHDOG-уведомления по done-задаче нет");
+	fs.writeFileSync(path.join(wdir6, "state.json"), JSON.stringify(stale)); // снова активная
+	(wd as any).escalate(stale, { ...whooks, notify: (t: string) => noted6.push(t) }, "тест");
+	assert.equal(readState(wdcwd6, "T-stale")?.stage, "escalated", "watchdog: активную задачу эскалация останавливает");
+}
+
 // watchdog: rpc-актёр завершил turn, а done-файла нет → нюдж без idle-порога,
 // а после исчерпания нюджей — эскалация (иначе «забыл финальный шаг» висит до 3 ч)
 const wdcwd5 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wd5-"));
@@ -380,11 +407,11 @@ try {
 		return t;
 	};
 	// фейк-агент: на бриф пишет артефакт + done, вердикт всегда pass
-	const mkPool = (dead: string[] = []): import("../scheduler.ts").AgentPool => ({
+	const mkPool = (dead: string[] = [], idRe = /T-s\d/): import("../scheduler.ts").AgentPool => ({
 		ensure: () => {},
 		alive: (a) => !dead.includes(a.name),
 		sendTo: (a, line) => {
-			const rd = path.join(scwd, ".pi", "pipeline", line.match(/T-s\d/)![0], line.match(/round-\d+/)![0]);
+			const rd = path.join(scwd, ".pi", "pipeline", line.match(idRe)![0], line.match(/round-\d+/)![0]);
 			fs.mkdirSync(rd, { recursive: true });
 			if (a.role === "worker") {
 				fs.writeFileSync(path.join(rd, "worker-report.md"), "# r\n## Статус: done\n");
@@ -444,6 +471,49 @@ try {
 	tickQueue(schedDeps(mkPool(), new Set()));
 	await new Promise((r) => setTimeout(r, 100));
 	assert.equal(readState(scwd, "T-s4")?.stage, "queued", "scheduler: занятые агенты — ждём освобождения");
+
+	// P0 v0.6: две queued-задачи на одних агентах раньше блокировали друг друга
+	// навсегда (queued считалась держателем) — очередь вставала молча
+	{
+		saveRegistry(scwd, { agents: [
+			{ name: "xw", role: "worker" as const, surface: { kind: "tmux" as const, target: "%1" } },
+			{ name: "xp", role: "planner" as const, surface: { kind: "tmux" as const, target: "%2" } },
+			{ name: "xj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } },
+		] });
+		const mkQ = (id: string, at: string) => {
+			const dir = path.join(scwd, ".pi", "pipeline", id);
+			fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+			const t: TaskState = { id, dir, base_head: null, cwd: scwd, round: 1, stage: "queued", max_rounds: 3, history: [], agents: { worker: "xw", planner: "xp", judge: "xj" }, started_at: at, stage_started_at: at };
+			fs.writeFileSync(path.join(dir, "spec.md"), "# S\n## Критерии приёмки\n- x\n");
+			fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(t));
+		};
+		mkQ("T-q1", "2026-01-01T00:00:00.000Z");
+		mkQ("T-q2", "2026-01-01T00:00:01.000Z");
+		const lq = new Set<string>();
+		const waitStage = async (id: string, not: string) => {
+			for (let k = 0; k < 100; k++) {
+				tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
+				const s = readState(scwd, id)?.stage ?? "";
+				if (s !== not) return s;
+				await new Promise((r) => setTimeout(r, 50));
+			}
+			return readState(scwd, id)?.stage ?? "";
+		};
+		assert.notEqual(await waitStage("T-q1", "queued"), "queued", "scheduler: из двух queued на одних агентах стартует первая (FIFO)");
+		for (let k = 0; k < 100 && readState(scwd, "T-q1")?.stage === "worker"; k++) {
+			tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		assert.notEqual(await waitStage("T-q2", "queued"), "queued", "scheduler: вторая queued стартует, когда агенты освободились");
+		// обе должны дойти до терминального состояния — иначе фоновые runTask
+		// останутся с таймерами и процесс тестов не завершится
+		for (let k = 0; k < 200; k++) {
+			const a = readState(scwd, "T-q1")?.stage ?? "";
+			const b = readState(scwd, "T-q2")?.stage ?? "";
+			if (a !== "worker" && a !== "planner" && a !== "judge" && b !== "worker" && b !== "planner" && b !== "judge") break;
+			await new Promise((r) => setTimeout(r, 100));
+		}
+	}
 	fs.rmSync(scwd, { recursive: true });
 }
 

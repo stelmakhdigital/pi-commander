@@ -28,7 +28,6 @@ export class LineBuffer {
 export interface RpcAgentOptions {
 	cwd: string;
 	model?: string;
-	bin?: string;
 	/** Каталог сессий агента (изолирует --continue от других сессий проекта). */
 	sessionDir?: string;
 	/** Продолжить последнюю сессию агента (память о прошлых задачах). */
@@ -58,7 +57,7 @@ export class RpcAgent {
 		if (this.opts.resume) args.push("--continue");
 		if (this.opts.model) args.push("--model", this.opts.model);
 		this.startedAt = Date.now();
-		this.proc = spawn(this.opts.bin ?? "pi", args, { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
+		this.proc = spawn("pi", args, { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
 		// после смерти ребёнка stream'ы дают асинхронный 'error' (EPIPE); без слушателя
 		// это uncaught exception, который роняет процесс conductor'а
 		for (const s of [this.proc.stdin, this.proc.stdout, this.proc.stderr]) s?.on("error", () => {});

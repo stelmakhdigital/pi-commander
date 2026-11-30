@@ -6,8 +6,9 @@
 import { loadRegistry } from "./registry.ts";
 import {
 	ROLES,
-	findClaimingTasks,
-	findQueuedTasks,
+	isActive,
+	isClaiming,
+	taskHistory,
 	runTask,
 	type Agent,
 	type LoopDeps,
@@ -52,17 +53,33 @@ export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: str
 	return { agents, problems };
 }
 
-/** Конфликт-чек: агент уже занят в другой задаче (активной или в очереди).
- *  Метка приоритетная: активная задача видна вместо очереди (иначе «занят: T-queued»
- *  скрывал бы, кто его реально держит). */
-export function busyAgents(cwd: string, exceptId?: string): Map<string, string> {
+/** Метки занятости по уже прочитанным состояниям (обход каталога — один на вызов).
+ *  Queued идут первыми, чтобы активная задача перетирала queued-метку
+ *  (иначе «занят: T-queued» скрывал бы реального держателя). */
+export function busyFrom(tasks: TaskState[], exceptId?: string): Map<string, string> {
 	const busy = new Map<string, string>();
-	const tasks = findClaimingTasks(cwd).filter((t) => t.id !== exceptId);
-	for (const t of [...tasks.filter((x) => x.stage === "queued"), ...tasks.filter((x) => x.stage !== "queued")]) {
+	const claim = tasks.filter((t) => t.id !== exceptId && isClaiming(t));
+	for (const t of [...claim.filter((x) => x.stage === "queued"), ...claim.filter((x) => x.stage !== "queued")]) {
 		for (const [r, name] of Object.entries(t.agents ?? {})) if (name) busy.set(name, `${t.id} (${r})`);
 	}
 	return busy;
 }
+
+/** Кто реально держит агентов: активные задачи + запущенные этим процессом.
+ *  Queued-задача в держатели не идёт: иначе две queued на одних агентах считают
+ *  друг друга занятыми и не стартуют никогда (тихий стоп всей очереди).
+ *  launched — id, запущенные этим процессом (их stage ещё может быть queued). */
+export function holderFrom(tasks: TaskState[], launched: Set<string>, exceptId?: string): Map<string, string> {
+	const busy = new Map<string, string>();
+	for (const t of tasks) {
+		if (t.id === exceptId || !isClaiming(t) || (!isActive(t) && !launched.has(t.id))) continue;
+		for (const [r, name] of Object.entries(t.agents ?? {})) if (name) busy.set(name, `${t.id} (${r})`);
+	}
+	return busy;
+}
+
+/** Конфликт-чек: агент уже занят в другой задаче (активной или в очереди). */
+export const busyAgents = (cwd: string, exceptId?: string): Map<string, string> => busyFrom(taskHistory(cwd), exceptId);
 
 /** Единая сборка LoopDeps (прямой запуск и очередь). */
 export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, notify: (t: string) => void): LoopDeps {
@@ -93,7 +110,9 @@ export interface SchedulerDeps {
 /** Один проход очереди: queued-задача стартует, когда её набор агентов свободен (FIFO). */
 export function tickQueue(d: SchedulerDeps): void {
 	try {
-		for (const t of findQueuedTasks(d.cwd)) {
+		// один обход каталога на тик (раньше — по одному на каждую queued-задачу)
+		const all = taskHistory(d.cwd);
+		for (const t of all.filter((x) => x.stage === "queued")) {
 			if (d.launched.has(t.id)) continue;
 			const { agents, problems } = resolveAgents(d.pool, d.cwd, t.agents);
 			if (problems.length) {
@@ -107,7 +126,7 @@ export function tickQueue(d: SchedulerDeps): void {
 					continue;
 				}
 			}
-			const busy = busyAgents(d.cwd, t.id);
+			const busy = holderFrom(all, d.launched, t.id);
 			if (agents.some((a) => busy.has(a.name))) continue; // ещё заняты — ждём
 			d.launched.add(t.id);
 			// без этого старт из очереди невидим: пользователь видел «поставлен в очередь»,

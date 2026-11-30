@@ -17,9 +17,8 @@ import {
 	ROLES,
 	atomicWrite,
 	findActiveTasks,
-	findClaimingTasks,
-	findQueuedTasks,
 	isClaiming,
+	isActive,
 	readState,
 	requestEscalation,
 	saveState,
@@ -29,7 +28,7 @@ import {
 	type Role,
 	type TaskState,
 } from "./state.ts";
-import { busyAgents, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
+import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
 import { isAlive as tmuxAlive, createWindow, createPane, sendLine } from "./tmux.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
@@ -115,12 +114,20 @@ export default function commander(pi: ExtensionAPI) {
 		notify(`[commander] ${t.id}: ESCALATION — ${reason}`);
 	};
 
+	/**
+	 * Единый корень проекта. Задачи создают инструменты (от ctx.cwd), а таймеры
+	 * очереди/watchdog его не получают: раздвоение = тихий стоп (задачи в одном
+	 * .pi/pipeline, наблюдение в другом). Первый вызов инструмента фиксирует корень.
+	 */
+	let projectRoot = process.cwd();
+	const rootOf = (cwd?: string): string => (projectRoot = cwd || projectRoot);
+
 	/** Задачи, застрявшие в активной стадии из-за рестарта conductor'а → честная
 	 *  эскалация с уведомлением (иначе пользователь о них узнаёт только из pipeline_status).
 	 *  Обязательно через requestEscalation (.escalate-файл): крутящийся zombie-runTask
 	 *  старого инстанса смотрит именно на файл, stage он затёр бы следующим setStage. */
 	try {
-		for (const t of findActiveTasks(process.cwd()))
+		for (const t of findActiveTasks(projectRoot))
 			escalateTask(t, "conductor перезапустился во время задачи — перезапусти (состояние: state.json)");
 	} catch {}
 
@@ -144,7 +151,7 @@ export default function commander(pi: ExtensionAPI) {
 
 	const launched = new Set<string>();
 
-	const queueTimer = setInterval(() => tickQueue({ cwd: process.cwd(), pool, launched, notify, escalate: escalateTask }), 3000);
+	const queueTimer = setInterval(() => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), 3000);
 	queueTimer.unref();
 
 	/** Watchdog: зацикливание/простой агентов в активных этапах → nudge → авто-эскалация. */
@@ -164,7 +171,9 @@ export default function commander(pi: ExtensionAPI) {
 	const WD = wdConfig(); // пороги c учётом env PI_CMDER_*
 	const wd = new Watchdog();
 	const wdTimer = setInterval(() => {
-		const cwd = process.cwd();
+		const cwd = projectRoot;
+		// tick — async: ошибка вне пер-задачной обёртки (напр. readdir .pi/pipeline) ушла бы
+		// как unhandled rejection из setInterval и уложила бы conductor вместе с rpc-детьми
 		wd.tick(cwd, {
 			alive,
 			notify,
@@ -181,7 +190,7 @@ export default function commander(pi: ExtensionAPI) {
 			},
 			actors: (t) => wdActors(cwd, t),
 			plannerOf: (t) => regAgent(cwd, t.agents?.planner) ?? null,
-		});
+		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
 	}, WD.tickMs);
 	wdTimer.unref();
 
@@ -213,7 +222,7 @@ export default function commander(pi: ExtensionAPI) {
 			),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const { agents, problems } = resolveAgents(pool, cwd, p.agents);
 			if (problems.length) return text("Pipeline не запущен:\n- " + problems.join("\n- "));
 
@@ -295,7 +304,7 @@ export default function commander(pi: ExtensionAPI) {
 			name: Type.Optional(Type.String({ description: "Имя шаблона — директория в templates/ пакета (например basic). Без name — список шаблонов." })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			if (!p.name) {
 				const list = listTemplates();
 				return list.length
@@ -322,7 +331,7 @@ export default function commander(pi: ExtensionAPI) {
 			id: Type.Optional(Type.String({ description: "id задачи (T-...)" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const render = (t: TaskState) => {
 				const active = t.stage === "worker" || t.stage === "planner" || t.stage === "judge";
 				// сколько этап идёт — главный вопрос при «что там моя задача», и он же
@@ -344,14 +353,15 @@ export default function commander(pi: ExtensionAPI) {
 				const t = readState(cwd, p.id);
 				return text(t ? render(t) : `Задача ${p.id} не найдена.`);
 			}
-			const active = findActiveTasks(cwd);
-			const queued = findQueuedTasks(cwd);
-			const done = taskHistory(cwd).filter((t) => !active.some((a) => a.id === t.id) && t.stage !== "queued").slice(-3);
+			const all = taskHistory(cwd); // один обход каталога на вызов инструмента
+			const active = all.filter(isActive);
+			const queued = all.filter((t) => t.stage === "queued");
+			const done = all.filter((t) => !isActive(t) && t.stage !== "queued").slice(-3);
 			if (!active.length && !queued.length && !done.length) return text("Задач нет.");
 			let out = active.length ? `Активные:\n\n${active.map(render).join("\n\n")}` : "Активных нет.";
 			// почему стоит в очереди — из-за какого агента и какой задачи (иначе «ждёт» ни о чём)
 			const whyQueued = (t: TaskState) => {
-				const busy = busyAgents(cwd, t.id);
+				const busy = busyFrom(all, t.id);
 				const wait = [...new Set(Object.values(t.agents ?? {}).filter((n): n is string => !!n && busy.has(n)))].map((n) => `${n}: ${busy.get(n)}`);
 				return wait.length ? ` (ждёт: ${wait.join(", ")})` : "";
 			};
@@ -378,7 +388,7 @@ export default function commander(pi: ExtensionAPI) {
 			yolo: Type.Optional(Type.Boolean({ description: "запустить pi с --yolo (kind=tmux-auto/split)" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const role = p.role as Role;
 			if (!ROLES.includes(role)) return text(`Неизвестная роль «${p.role}». Допустимо: ${ROLES.join(", ")}.`);
 			const kind = p.kind ?? "tmux";
@@ -434,16 +444,17 @@ export default function commander(pi: ExtensionAPI) {
 		description: "Список зарегистрированных pipeline-агентов: роль, транспорт, живость; активные задачи и занятость. Мёртвые агенты остаются в реестре — удалять: pipeline_remove name=... или dead=true.",
 		parameters: Type.Object({}),
 		async execute(_id, _p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
 			if (!reg.agents.length) return text("Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]");
-			const busy = busyAgents(cwd);
+			const all = taskHistory(cwd); // один обход каталога на вызов
+			const busy = busyFrom(all);
 			const lines = reg.agents.map((a) => {
 				const ok = alive(a);
 				const b = busy.get(a.name);
 				return `${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`;
 			});
-			const active = findActiveTasks(cwd);
+			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");
 			return text(lines.join("\n"));
 		},
@@ -463,13 +474,14 @@ export default function commander(pi: ExtensionAPI) {
 			force: Type.Optional(Type.Boolean({ description: "Удалить даже если агент занят в активной/очередной задаче (задача остановится)" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
 			if (!reg.agents.length) return text("Реестр пуст — удалять некого.");
 			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !alive(a)) : [];
 			if (p.name && !targets.length) return text(`Агент «${p.name}» не найден в реестре (pipeline_agents).`);
 			if (!p.name && !targets.length) return text(p.dead ? "Мёртвых агентов нет — реестр чистый." : "Укажи name или dead=true.");
-			const busy = busyAgents(cwd);
+			const all = taskHistory(cwd); // один обход каталога на вызов
+			const busy = busyFrom(all);
 			const out: string[] = [];
 			for (const a of targets) {
 				const b = busy.get(a.name);
@@ -478,7 +490,7 @@ export default function commander(pi: ExtensionAPI) {
 					continue;
 				}
 				if (b) {
-					for (const t of findClaimingTasks(cwd)) {
+					for (const t of all.filter(isClaiming)) {
 						if (Object.values(t.agents ?? {}).includes(a.name)) {
 							stopTask(t, `агент ${a.name} удалён из реестра (force)`);
 							out.push(`задача ${t.id} остановлена (агент ${a.name} занят в ней)`);
@@ -507,7 +519,7 @@ export default function commander(pi: ExtensionAPI) {
 			message: Type.String({ description: "Сообщение (для tmux — одна строка, для rpc — можно многострочное)" }),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			const a = loadRegistry(cwd).agents.find((x) => x.name === p.name);
 			if (!a) return text(`Агент «${p.name}» не найден в реестре.`);
 			if (a.surface.kind === "rpc") ensureRpc(a, cwd);
@@ -528,7 +540,7 @@ export default function commander(pi: ExtensionAPI) {
 			id: Type.Optional(Type.String({ description: "id задачи; по умолчанию все активные" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
-			const cwd = ctx.cwd || process.cwd();
+			const cwd = rootOf(ctx.cwd);
 			if (p.id) {
 				const t = readState(cwd, p.id);
 				if (!t) return text(`Задача ${p.id} не найдена.`);
@@ -537,7 +549,7 @@ export default function commander(pi: ExtensionAPI) {
 				stopTask(t);
 				return text(`Aborted: ${t.id}. Агенты доделают текущий этап, цикл не продолжится.`);
 			}
-			const targets = findClaimingTasks(cwd);
+			const targets = taskHistory(cwd).filter(isClaiming);
 			if (!targets.length) return text("Активных задач нет.");
 			for (const t of targets) stopTask(t);
 			return text(`Aborted: ${targets.map((t) => t.id).join(", ")}. Агенты доделают текущий этап, цикл не продолжится.`);

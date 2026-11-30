@@ -25,8 +25,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { findActiveTasks, MAX_QA_PER_STAGE, parseSlices, readEscalation, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
-import { isRepo, statusSig } from "./git.ts";
+import { findActiveTasks, isActive, MAX_QA_PER_STAGE, parseSlices, readEscalation, readState, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
+import { statusSig } from "./git.ts";
 
 /** Пороги (мс): дефолты. Переопределяются env PI_CMDER_* и конструктором Watchdog'а. */
 export const WD = {
@@ -224,6 +224,8 @@ function dirSig(dir: string, skipDirs: Set<string>): string {
 	// bookkeeping conductor'а/watchdog'а — не прогресс агента (иначе saveState/
 	// нюдж-маркеры сбрасывали idle-отсчёт ложным «прогрессом»)
 	const skipFiles = new Set(["state.json", ".escalate", ".abort", "spec.md"]);
+	// atomicWrite пишет `${file}.${pid}.tmp` рядом с целью: транзиентный (или осиротевший)
+	// tmp давал ложную «новую сигнатуру» и сбрасывал idle-отсчёт навечно
 	let max = 0;
 	let n = 0;
 	const files: string[] = [];
@@ -238,7 +240,7 @@ function dirSig(dir: string, skipDirs: Set<string>): string {
 			if (e.isDirectory()) {
 				if (skipDirs.has(e.name)) continue;
 				walk(path.join(d, e.name), rel ? `${rel}/${e.name}` : e.name);
-			} else if (!skipFiles.has(e.name)) {
+			} else if (!skipFiles.has(e.name) && !e.name.endsWith(".tmp")) {
 				n++;
 				try {
 					const st = fs.statSync(path.join(d, e.name));
@@ -255,8 +257,9 @@ function dirSig(dir: string, skipDirs: Set<string>): string {
 /** Сигнатура стадии задачи: всё, что говорит «агент что-то меняет». */
 export async function taskSignature(t: TaskState): Promise<string> {
 	const parts: string[] = [`${t.stage}:${t.round}`, dirSig(t.dir, new Set(["worktrees", "sessions"]))];
-	const sigs: Promise<string>[] = [];
-	if (isRepo(t.cwd)) sigs.push(gitSig(t.cwd));
+	// git — всегда async и без isRepo-проверки: statusSig отдаёт "" на не-репо,
+	// а синхронный execFileSync в тике морозил event loop conductor'а
+	const sigs: Promise<string>[] = [gitSig(t.cwd)];
 	if (t.mode === "sliced" && t.round === 1) {
 		const wtRoot = path.join(t.dir, "worktrees");
 		for (const e of fs.existsSync(wtRoot) ? fs.readdirSync(wtRoot, { withFileTypes: true }) : [])
@@ -417,12 +420,16 @@ export class Watchdog {
 	}
 
 	private escalate(t: TaskState, h: WatchdogHooks, reason: string): void {
-		requestEscalation(t, reason);
-		t.stage = "escalated";
-		t.notes = `watchdog: ${reason}`;
-		saveState(t);
+		// между чтением задачи и этой записью был awaited git: задача могла дойти до pass.
+		// Запись устаревшего снимка стёрла бы итоговый stage и дала бы ложное уведомление.
+		const fresh = readState(t.cwd, t.id);
+		if (!fresh || !isActive(fresh)) return;
+		requestEscalation(fresh, reason);
+		fresh.stage = "escalated";
+		fresh.notes = `watchdog: ${reason}`;
+		saveState(fresh);
 		h.notify(
-			`[commander] ${t.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.`,
+			`[commander] ${fresh.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.`,
 		);
 	}
 
