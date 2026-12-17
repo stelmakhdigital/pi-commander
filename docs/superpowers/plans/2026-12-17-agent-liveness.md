@@ -80,7 +80,7 @@ git commit -m "tmux: живость панели по pane_current_command, об
 ## Task 2: Каталог сессий у панелей и команда запуска панели
 
 **Files:**
-- Modify: `state.ts` (`panelSessionDir`), `tmux.ts` (`piPanelCmd`), `index.ts` (`pipeline_register` kind=tmux-auto/split, хук `sessionDir`), `test/selfcheck.ts`, `test/tools.ts`
+- Modify: `state.ts` (`panelSessionDir`), `tmux.ts` (`piPanelCmd`), `index.ts` (`pipeline_register` kind=tmux-auto/split, хук `sessionDir`), `test/selfcheck.ts`
 
 **Interfaces:**
 - Consumes: `PIPELINE_DIR(cwd)` (state.ts), параметр `yolo` `pipeline_register` (уже есть).
