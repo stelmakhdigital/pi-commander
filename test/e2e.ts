@@ -295,6 +295,9 @@ await runTask(t10p, {
 assert.equal(t10p.stage, "escalated", `T-esc-note stage=${t10p.stage}`);
 assert.ok(n10p.some((t) => t.includes("ESCALATION") && t.includes("⚠ после завершения активен: w/repro · bash")),
 	"ESCALATION-уведомление несёт нотку: актёр сдох, а подагент доламывает");
+// разделитель: нотка — отдельное предложение после «Состояние: <путь>» (как в PASS), а не прилеплена к пути
+assert.ok(n10p.some((t) => /state\.json\. ⚠ после завершения активен/.test(t)),
+	"ESCALATION: нотка отделена от «Состояние: <путь>» точкой с пробелом");
 console.log("e2e escalation note: OK");
 
 // abort: in-memory stage у runTask устарел (aborted пишет tool в свою копию) —

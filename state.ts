@@ -467,7 +467,9 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		// агент, не заглядывая в панель; пустой (экрана нет / не снялся) пропускаем
 		const f = actor ? formatPaneTail(deps.paneTail?.(actor) ?? "") : "";
 		const n = note(task);
-		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}${f ? ` Экран ${actor!.name}: ${f}.` : ""}${n ? ` ${n}` : ""}`);
+		// нотка — отдельное предложение: после «Состояние: <путь>» через «. » (как в PASS),
+		// после хвоста экрана — он сам заканчивается точкой — через пробел
+		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}${f ? ` Экран ${actor!.name}: ${f}.` : ""}${n ? `${f ? " " : ". "}${n}` : ""}`);
 	};
 	/** Watchdog уже уведомил — runTask молча останавливается (двойной notify не нужен). */
 	const checkEsc = (): boolean => {
