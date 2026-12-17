@@ -156,14 +156,14 @@ assert.ok(!ag.includes("Экран"), "agents: экран tmux-актёра не
 assert.match(ag, /w1 · мёртв/, "agents: у tmux-актёра doing из paneState, без capture-pane");
 snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
 const ag2 = await out4("pipeline_agents", {});
-assert.match(ag2, /w1\/quiet-y · думает · 70 с · снапшот молчит/, "просроченный снапшот помечен словами спека");
+assert.match(ag2, /w1\/quiet-y · думает · 70 с назад · снапшот молчит/, "просроченный снапшот помечен словами спека");
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает** (`npm test`, нет строк `w1/repro-x` в выводе).
 
 - [ ] **Step 3: Реализовать `agentRows` в `index.ts`:** сессионный каталог актёра — `panelSessionDir(cwd, a.name)` для tmux и `rpcSessionDir(cwd, a.name)` для rpc (спящий rpc → каталога нет, `subagentRows` вернёт `[]`); строка самого актёра (`who = a.name`, `ageSec = 0`): tmux при `withTail` — `doing` из первой непустой строки `formatPaneTail(capturePane(target))`, capturePane упал → `doing: "экран не снялся"`; tmux без `withTail` — по `paneState`: `жив` / `оболочка` / `мёртв`, без tmux-вызовов; rpc — `lastToolFromSession`, нет логов → `doing: "нет данных"`, `ageSec` оттуда же. Дальше `subagentRows(sessionDir, now)`. Вне `withTail` вызовов tmux ровно ноль.
 
-- [ ] **Step 4: Вывод.** В `pipeline_status` под строкой этапа — актёры задачи (`regAgent` в `index.ts` уже есть): `  <who> · <doing>` и у строк с `ageSec > 0` дописываем ` (<ageSec> с назад)`, подагенты — с отступом `      ⌄ `; у строки с `row.stale` к `doing` дописываем ` · снапшот молчит` (модуль этого не делает, см. Task 1); терминальный этап — отдельной строкой `staleDoneNote(t.stage, rows)`. В `pipeline_agents` — `agentRows(cwd, a, Date.now(), false)`: подагенты видны, экран не снимается.
+- [ ] **Step 4: Вывод.** Формат строки один для всех: `<who> · <doing>`, далее при `ageSec > 0` — ` · <ageSec> с назад`, далее при `row.stale` — ` · снапшот молчит` (модуль этого не делает, см. Task 1). В `pipeline_status` под строкой этапа — актёры задачи (`regAgent` в `index.ts` уже есть) с двумя пробелами, подагенты — шестью пробелами и `⌄ `; терминальный этап — отдельной строкой `staleDoneNote(t.stage, rows)`. В `pipeline_agents` — `agentRows(cwd, a, Date.now(), false)`: подагенты видны, экран не снимается.
 
 - [ ] **Step 5: `npm test` → PASS**, коммит `feat: живой обзор агентов и подагентов в pipeline_status и pipeline_agents`.
 
