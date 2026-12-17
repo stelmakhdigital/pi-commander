@@ -10,7 +10,7 @@ import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
-import { subagentRows } from "../activity.ts";
+import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -506,6 +506,11 @@ snap("tester-a2", { providerActive: true, agentActive: true }, 41_000);
 snap("scout-a3", { agentActive: false, turnActive: false }, 2_000);
 const dead = snap("old-a4", { toolActive: true, toolName: "read", agentActive: true }, 30 * 3_600_000);
 fs.writeFileSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), "{не json");
+// mtime ~2 с от NOW: со «свежим» реальным mtime уборка сносит файл до JSON.parse, и ветка «битый JSON → continue» не исполняется
+fs.utimesSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), new Date(NOW - 2_000), new Date(NOW - 2_000));
+// ts=1e999 после JSON.parse — валидное number (Infinity): без проверки на конечность ageSec становится NaN
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), '{"v":1,"ts":1e999,"agentActive":true}');
+fs.utimesSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), new Date(NOW - 2_000), new Date(NOW - 2_000));
 fs.writeFileSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl"), "{}\n");
 const rows = subagentRows(ad, NOW);
 assert.deepEqual(
@@ -516,6 +521,28 @@ assert.ok(rows[0].ageSec === 1 && rows[2].ageSec === 41, "ageSec — целые 
 assert.ok(!fs.existsSync(dead), "снапшот старше SNAPSHOT_TTL_MS удалён");
 assert.ok(fs.existsSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl")), "уборка не трогает .jsonl");
 assert.deepEqual(subagentRows(path.join(ad, "нет-такого"), NOW), [], "нет каталога — пустой список, не исключение");
+
+// чем занят rpc-актёр (хвост session jsonl) и нотка о работе после терминального этапа
+const sd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sess-"));
+fs.writeFileSync(path.join(sd, "2026-12-17_s.jsonl"), [
+	JSON.stringify({ message: { content: [{ type: "toolCall", name: "read", arguments: { path: "a" } }] } }),
+	JSON.stringify({ message: { content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }] } }),
+	"хвост без переноса",
+].join("\n"));
+const last = lastToolFromSession(sd, NOW)!;
+assert.equal(last.doing, "bash", "rpc-актёр: последняя tool-строка jsonl");
+assert.equal(lastToolFromSession(path.join(sd, "нету"), NOW), null, "нет логов — null");
+
+const fresh: ActorRow = { who: "w1/repro", doing: "bash", ageSec: 7, stale: false, kind: "subagent" };
+const quiet: ActorRow = { who: "w1/tester", doing: "пауза", ageSec: 300, stale: true, kind: "subagent" };
+assert.match(staleDoneNote("done", [quiet, fresh]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/);
+assert.equal(staleDoneNote("done", [quiet]), null, "все молчат — нотки нет");
+for (const st of ["worker", "queued"]) assert.equal(staleDoneNote(st, [fresh]), null, `${st}: этап живой, нотки нет`);
+for (const st of ["done", "escalated", "aborted"]) assert.ok(staleDoneNote(st, [fresh]), `${st}: терминальный этап`);
+// « и ещё N» — только при N ≥ 2 лишних активных строк (первая — сама нотка)
+const fresh2: ActorRow = { who: "w1/tester", doing: "думает", ageSec: 2, stale: false, kind: "subagent" };
+assert.match(staleDoneNote("done", [fresh, fresh2]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/, "одна лишняя активная — без «и ещё»");
+assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) ?? "", /\) и ещё 2$/, "три активных — свёртка в « и ещё 2»");
 }
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди

@@ -67,7 +67,7 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 			} catch {
 				continue;
 			}
-			if (!s || typeof s !== "object" || s.v !== 1 || typeof s.ts !== "number") continue;
+			if (!s || typeof s !== "object" || s.v !== 1 || typeof s.ts !== "number" || !Number.isFinite(s.ts)) continue; // ts=1e999 парсится в Infinity — возраст стал бы NaN
 			const doing = s.toolActive && s.toolName ? s.toolName : s.providerActive ? "ожидает модели" : s.agentActive || s.turnActive ? "думает" : "пауза";
 			rows.push({
 				who: name.slice(0, -".activity.json".length),
@@ -84,4 +84,71 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 	}
 	rows.sort((a, b) => (a.who < b.who ? -1 : a.who > b.who ? 1 : 0));
 	return rows;
+}
+
+/** Чем занят rpc-актёр: имя последнего tool-вызова в хвосте самого свежего `.jsonl` каталога
+ *  сессий (приём — как `sessionLoopDetect`, но нужен один вызов, а не окно). Записи
+ *  без временных меток — `ageSec` от `mtime` файла. */
+export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
+	let latest: string | null = null;
+	let mtime = -1;
+	try {
+		for (const e of fs.readdirSync(sessionDir)) {
+			if (!e.endsWith(".jsonl")) continue;
+			const m = fs.statSync(path.join(sessionDir, e)).mtimeMs;
+			if (m > mtime) {
+				mtime = m;
+				latest = path.join(sessionDir, e);
+			}
+		}
+	} catch {
+		return null; // каталога сессий нет — агент ещё не писал лог
+	}
+	if (!latest) return null;
+	let tail = "";
+	try {
+		const size = fs.statSync(latest).size;
+		const start = Math.max(0, size - maxBytes);
+		const fd = fs.openSync(latest, "r");
+		try {
+			const buf = Buffer.alloc(size - start);
+			fs.readSync(fd, buf, 0, buf.length, start);
+			tail = buf.toString("utf8");
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return null;
+	}
+	let doing: string | null = null;
+	for (const line of tail.split("\n")) {
+		if (!line.includes('"toolCall"')) continue;
+		try {
+			const content = (JSON.parse(line) as { message?: { content?: unknown } }).message?.content;
+			if (!Array.isArray(content)) continue;
+			for (const c of content as Array<{ type?: string; name?: string }>) {
+				if (c?.type !== "toolCall" || !c.name) continue;
+				doing = c.name; // короткое имя инструмента (спек: «bash», не команда целиком)
+			}
+		} catch {
+			// хвост мог начаться с середины записи или оборваться посреди неё — предыдущий вызов уже учтён
+		}
+	}
+	if (!doing) return null;
+	return { doing, ageSec: Math.max(0, Math.round((now - mtime) / 1000)) };
+}
+
+/** Терминальные этапы (`state.ts:60`): человек ждёт тишины, а агент может доламывать. */
+const TERMINAL_STAGES = new Set(["done", "escalated", "aborted"]);
+
+/** «Задача завершена, а кто-то активен»: одна предупреждающая строка (или null).
+ *  Берётся первая по сортировке непросроченная строка; остальные — « и ещё N» при N ≥ 2. */
+export function staleDoneNote(stage: string, rows: ActorRow[], staleMs = SNAPSHOT_STALE_MS): string | null {
+	if (!TERMINAL_STAGES.has(stage)) return null;
+	const active = rows.filter((r) => r.ageSec * 1000 < staleMs);
+	if (active.length === 0) return null;
+	active.sort((a, b) => (a.who < b.who ? -1 : a.who > b.who ? 1 : 0));
+	const r = active[0];
+	const rest = active.length - 1;
+	return `⚠ после завершения активен: ${r.who} · ${r.doing} (${r.ageSec} с назад)` + (rest >= 2 ? ` и ещё ${rest}` : "");
 }
