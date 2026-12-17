@@ -87,8 +87,10 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 }
 
 /** Чем занят rpc-актёр: имя последнего tool-вызова в хвосте самого свежего `.jsonl` каталога
- *  сессий (приём — как `sessionLoopDetect`, но нужен один вызов, а не окно). Записи
- *  без временных меток — `ageSec` от `mtime` файла. */
+ *  сессий (приём — как `sessionLoopDetect`, но нужен один вызов, а не окно). Возраст — от
+ *  ISO-`timestamp` ЗАПИСИ последнего toolCall (в session jsonl v3 метка есть у каждой записи);
+ *  любая допись (например, финальный ответ) двигает mtime файла, а не метку toolCall —
+ *  по нему возраст был бы враньём. `mtimeMs` файла — fallback, только если у записи метки нет. */
 export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
 	let latest: string | null = null;
 	let mtime = -1;
@@ -121,21 +123,25 @@ export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 
 		return null;
 	}
 	let doing: string | null = null;
+	let recTs: number | null = null; // метка последней toolCall-записи; null — метки нет, fallback на mtime
 	for (const line of tail.split("\n")) {
 		if (!line.includes('"toolCall"')) continue;
 		try {
-			const content = (JSON.parse(line) as { message?: { content?: unknown } }).message?.content;
+			const rec = JSON.parse(line) as { timestamp?: unknown; message?: { content?: unknown } };
+			const content = rec.message?.content;
 			if (!Array.isArray(content)) continue;
 			for (const c of content as Array<{ type?: string; name?: string }>) {
 				if (c?.type !== "toolCall" || !c.name) continue;
 				doing = c.name; // короткое имя инструмента (спек: «bash», не команда целиком)
+				const t = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : NaN;
+				recTs = Number.isFinite(t) ? t : null;
 			}
 		} catch {
 			// хвост мог начаться с середины записи или оборваться посреди неё — предыдущий вызов уже учтён
 		}
 	}
 	if (!doing) return null;
-	return { doing, ageSec: Math.max(0, Math.round((now - mtime) / 1000)) };
+	return { doing, ageSec: Math.max(0, Math.round((now - (recTs ?? mtime)) / 1000)) };
 }
 
 /** Терминальные этапы (`state.ts:60`): человек ждёт тишины, а агент может доламывать. */

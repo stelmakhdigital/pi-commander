@@ -533,6 +533,20 @@ const last = lastToolFromSession(sd, NOW)!;
 assert.equal(last.doing, "bash", "rpc-актёр: последняя tool-строка jsonl");
 assert.equal(lastToolFromSession(path.join(sd, "нету"), NOW), null, "нет логов — null");
 
+// возраст — из timestamp ЗАПИСИ последнего toolCall, mtime файла только fallback.
+// Живой прогон давал ложь: toolCall 10 мин назад, финальный ответ тронул файл
+// секунду назад → «активен (0 с назад)» при полном бездельи.
+const sd2 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sess-ts-"));
+const f2 = path.join(sd2, "2026-12-17_s.jsonl");
+fs.writeFileSync(f2, [
+	JSON.stringify({ type: "assistant", id: "1", parentId: null, timestamp: new Date(NOW - 600_000).toISOString(), message: { content: [{ type: "toolCall", name: "write", arguments: { path: "x" } }] } }),
+	JSON.stringify({ type: "assistant", id: "2", parentId: "1", timestamp: new Date(NOW - 1_000).toISOString(), message: { content: [{ type: "text", text: "готово" }] } }),
+].join("\n"));
+fs.utimesSync(f2, new Date(), new Date()); // файл тронут «сейчас» — mtime не в счёт
+const last2 = lastToolFromSession(sd2, NOW);
+assert.deepEqual(last2, { doing: "write", ageSec: 600 }, "возраст из метки записи, а не из свежего mtime файла");
+assert.equal(staleDoneNote("done", [{ who: "w1", doing: last2!.doing, ageSec: last2!.ageSec, stale: false, kind: "subagent" }]), null, "rpc-актёр молчит 10 мин — ложной нотки нет");
+
 const fresh: ActorRow = { who: "w1/repro", doing: "bash", ageSec: 7, stale: false, kind: "subagent" };
 const quiet: ActorRow = { who: "w1/tester", doing: "пауза", ageSec: 300, stale: true, kind: "subagent" };
 assert.match(staleDoneNote("done", [quiet, fresh]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/);
