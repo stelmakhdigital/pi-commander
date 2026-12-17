@@ -43,6 +43,24 @@ export function isAlive(pane: string): boolean {
 	}
 }
 
+/** Пробка живости: сразу после split-window в панели сидит оболочка-враппер
+ *  (pane_current_command обновляется ~раз в секунду), так что одиночное «мёртв»
+ *  на старте панели — ещё не смерть. Отвечает «мёртв» только после двух подряд
+ *  мёртвых показаний по target; первое «жив» сбрасывает счётчик. Счётчики по
+ *  target'ам независимы. Снимок передаётся аргументом — тестируется без tmux. */
+export function debouncedAlive(snapshot: (target: string) => boolean): (target: string) => boolean {
+	const deadStreak = new Map<string, number>();
+	return (target) => {
+		if (snapshot(target)) {
+			deadStreak.delete(target);
+			return true;
+		}
+		const streak = (deadStreak.get(target) ?? 0) + 1;
+		deadStreak.set(target, streak);
+		return streak < 2;
+	};
+}
+
 /** Новая detached-панель в окне conductor'а, запускающая command (например `pi '<bootstrap>'`).
  *  Возвращает pane id. Равномерная пересборка: иначе каждый split берёт половину предыдущей панели. */
 export function createPane(sourcePane: string, command?: string): string {

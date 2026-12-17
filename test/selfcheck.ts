@@ -9,7 +9,7 @@ import { LineBuffer } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
-import { paneLooksAlive, SHELL_CMDS } from "../tmux.ts";
+import { paneLooksAlive, debouncedAlive, SHELL_CMDS } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -400,6 +400,28 @@ assert.equal(paneLooksAlive(false, "pi"), true, "tmux: pi вложенной о�
 assert.equal(paneLooksAlive(false, "zsh"), false, "tmux: оболочка вместо pi = агент мёртв");
 assert.equal(paneLooksAlive(true, "node"), false, "tmux: pane_dead=1 = мёртв");
 assert.ok(SHELL_CMDS.has("bash") && SHELL_CMDS.has("-"), "tmux: список оболочек полон");
+
+// пробка живости: сразу после создания панели в ней оболочка-враппер (pane_current_command
+// обновляется ~раз в секунду) — первое «мёртв» ещё не смерть. Снимок — аргумент, tmux не нужен.
+{
+const live = new Map<string, boolean>([["%a", true], ["%b", true]]);
+const probe = debouncedAlive((t) => live.get(t) ?? false);
+assert.equal(probe("%a"), true, "tmux: живое показание — жив");
+live.set("%a", false);
+assert.equal(probe("%a"), true, "tmux: первое «мёртв» — ещё жив (переходная оболочка на старте)");
+live.set("%a", false);
+assert.equal(probe("%a"), false, "tmux: два «мёртв» подряд — мёртв");
+live.set("%a", true);
+assert.equal(probe("%a"), true, "tmux: «жив» даёт жив");
+live.set("%a", false);
+assert.equal(probe("%a"), true, "tmux: «жив» сбросил счётчик — первое «мёртв» снова прощается");
+// независимость target'ов: счётчик %b не наследует историю %a
+live.set("%b", false);
+assert.equal(probe("%b"), true, "tmux: первый «мёртв» по %b — жив, несмотря на историю %a");
+live.set("%b", false);
+assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёртв, %a не помеха");
+assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
+}
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.

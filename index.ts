@@ -29,7 +29,7 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, createWindow, createPane, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, debouncedAlive, createWindow, createPane, sendLine } from "./tmux.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -71,7 +71,11 @@ export default function commander(pi: ExtensionAPI) {
 		rpcAgents.set(a.name, new RpcAgent({ cwd: a.surface.cwd ?? cwd, model: a.surface.model, sessionDir, resume: hadBefore || dirHasSessions(sessionDir) }));
 	};
 
-	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
+	// Пробка для наблюдения: на старте панели первые ~секунду в ней оболочка-враппер —
+	// единственный «мёртв» не смерть (runTask проверяет живость на первом же витке).
+	// Одиночный снимок tmuxAlive в pipeline_register сознательно без пробки: там отказ немедленный верен.
+	const tmuxAliveProbed = debouncedAlive(tmuxAlive);
+	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAliveProbed(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
 	const sendTo = (a: Agent, line: string, cwd: string) => {
 		if (a.surface.kind === "tmux") {
 			sendLine(a.surface.target, line);
