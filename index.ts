@@ -229,6 +229,15 @@ export default function commander(pi: ExtensionAPI) {
 	}, WD.tickMs);
 	wdTimer.unref();
 
+	/** Снимок состояния панели; панели нет / tmux упал — для обзора это мёртвая панель. */
+	const tmuxSnap = (target: string): { dead: boolean; cmd: string } => {
+		try {
+			return paneState(target);
+		} catch {
+			return { dead: true, cmd: "" };
+		}
+	};
+
 	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
 	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
 	 *  по запросу человека) снимает экран tmux-панели (capture-pane); withTail=false —
@@ -237,13 +246,6 @@ export default function commander(pi: ExtensionAPI) {
 	 *  снимает сама одним `list-panes`. Мёртвый/спящий актёр не бросает: нет экрана/логов —
 	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
 	 *  Пригодился Task 5: LoopDeps.activityNote собирает нотку уведомлений через noteRows. */
-	const tmuxSnap = (target: string): { dead: boolean; cmd: string } => {
-		try {
-			return paneState(target);
-		} catch {
-			return { dead: true, cmd: "" }; // панели нет / tmux упал — для обзора это мёртвая панель
-		}
-	};
 	const agentRows = (cwd: string, a: Agent, now: number, withTail = true, pane?: { dead: boolean; cmd: string } | null): ActorRow[] => {
 		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
 		let doing: string;
