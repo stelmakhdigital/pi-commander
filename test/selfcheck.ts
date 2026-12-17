@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
-import { LineBuffer } from "../rpc.ts";
+import { LineBuffer, responseError } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
@@ -559,7 +559,11 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 
 // ошибка rpc-агента валит этап сразу (waitForStage ждал бы done-файла вечно — гонка с таймаутом)
 {
-	const withTimeout = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<{ reason: "timeout" }>((r) => setTimeout(() => r({ reason: "timeout" }), ms))]);
+	// clearTimeout: выигравшая гонка не должна держать event loop своим таймером
+	const withTimeout = <T,>(p: Promise<T>, ms: number) => {
+		let t: ReturnType<typeof setTimeout> | undefined;
+		return Promise.race([p, new Promise<{ reason: "timeout" }>((r) => (t = setTimeout(() => r({ reason: "timeout" }), ms)))]).finally(() => clearTimeout(t));
+	};
 	const ecwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-agenterr-"));
 	const edir = path.join(ecwd, ".pi", "pipeline", "T-aerr");
 	fs.mkdirSync(path.join(edir, "round-1"), { recursive: true });
@@ -567,7 +571,19 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 	const eactor: Agent = { name: "w", role: "worker", surface: { kind: "rpc" } };
 	const edeps: LoopDeps = { agents: [eactor], sendTo: () => {}, alive: () => true, notify: () => {}, agentError: () => "provider: 429 rate limit" };
 	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), edeps, eactor), 5000))?.reason, "agent-error", "waitForStage: ошибка агента = провал этапа");
+	// триггер — только отказ транспорта: response с success:false; пустой текст ошибки
+	// тоже отказ (`||`, а не `??`), иначе `"error": ""` не уронил бы этап вообще
+	assert.equal(responseError({ type: "response", success: false, error: "" }), "rpc error", "responseError: пустой текст ошибки видим");
+	assert.equal(responseError({ type: "response", success: false, error: "provider: 429" }), "provider: 429", "responseError: текст ошибки");
+	assert.equal(responseError({ type: "response", success: true }), null, "responseError: success — не ошибка");
+	// stderr — диагностика (RpcAgent.lastStderr), этап не валит: обвязка пула (index.ts)
+	// читает только lastError — штатный warning есть, агент жив: ждём done-файл дальше
+	const transport = { lastError: null as string | null, lastStderr: null as string | null };
+	const sdeps: LoopDeps = { ...edeps, agentError: () => transport.lastError };
+	transport.lastStderr = "warning: штатный warning pi";
+	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), sdeps, eactor), 2500))?.reason, "timeout", "waitForStage: warning в stderr этап не валит");
 	// done-файл важнее ошибки: агент ошибся, но финальный шаг сделал
+	// (заодно добивает брошенную на stderr-гонке waitForStage — иначе она держала бы event loop)
 	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
 	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
 }

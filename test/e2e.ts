@@ -86,7 +86,9 @@ const p2 = runTask(t2, {
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «работает» (done-файла нет)
 fs.writeFileSync(path.join(dir2, ".abort"), "");
-await Promise.race([p2, new Promise((_, rej) => setTimeout(() => rej(new Error("abort не сработал")), 10_000))]);
+// clearTimeout: выигравшая гонка не держит event loop своим таймером
+let guard2: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p2, new Promise((_, rej) => (guard2 = setTimeout(() => rej(new Error("abort не сработал")), 10_000)))]).finally(() => clearTimeout(guard2));
 assert.ok(n2.some((t) => t.includes("T-abort") && t.includes("aborted")), "abort: цикл уведомил об остановке (и убрал worktrees)");
 console.log("e2e abort: OK");
 
@@ -102,7 +104,8 @@ const p3 = runTask(t3, {
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «зациклился» (done-файла нет)
 requestEscalation(t3, "нет нового прогресса 45 мин в этапе worker (nudge'ов: 2)");
-await Promise.race([p3, new Promise((_, rej) => setTimeout(() => rej(new Error("эскалация не сработала")), 10_000))]);
+let guard3: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p3, new Promise((_, rej) => (guard3 = setTimeout(() => rej(new Error("эскалация не сработала")), 10_000)))]).finally(() => clearTimeout(guard3));
 assert.equal(t3.stage, "escalated", `T-esc stage=${t3.stage}`);
 assert.ok((t3.notes ?? "").includes("watchdog") && (t3.notes ?? "").includes("нет нового прогресса"), "T-esc notes: причина watchdog");
 assert.equal(n3.length, 0, "T-esc: двойного notify нет (уведомил watchdog)");
@@ -122,7 +125,8 @@ const p4 = runTask(t4, {
 	notify: (t) => n4.push(t),
 	agentError: (a) => (a.role === "worker" ? "provider: 429 rate limit" : null),
 });
-await Promise.race([p4, new Promise((_, rej) => setTimeout(() => rej(new Error("ошибка агента не уронила этап")), 6_000))]);
+let guard4: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p4, new Promise((_, rej) => (guard4 = setTimeout(() => rej(new Error("ошибка агента не уронила этап")), 6_000)))]).finally(() => clearTimeout(guard4));
 assert.equal(t4.stage, "escalated", `T-err stage=${t4.stage}`);
 assert.ok((t4.notes ?? "").includes("429"), "T-err notes: текст ошибки агента");
 assert.ok(n4.some((t) => t.includes("T-err") && t.includes("ESCALATION")), "T-err: пользователь уведомлён");

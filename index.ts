@@ -152,8 +152,9 @@ export default function commander(pi: ExtensionAPI) {
 		killAgent: (a) => {
 			if (a.name.includes("/")) dropRpc(a.name);
 		},
-		// ошибка rpc-агента (response.success=false / stderr / spawn) — валит этап;
-		// tmux-агент ошибки не даёт, его смерть ловит живость (debouncedAlive)
+		// отказ транспорта rpc-агента (response.success=false / spawn) — валит этап; stderr —
+		// диагностика (lastStderr), не триггер; tmux-агент ошибки не даёт, его смерть
+		// ловит живость (debouncedAlive)
 		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
 	};
 
