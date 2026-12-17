@@ -166,7 +166,12 @@ Expected: FAIL — первый ассерт даёт `"timeout"` вместо `
 
 - [ ] **Step 3: Реализовать проброс ошибки**
 
-`rpc.ts`: в `prompt(line)` перед записью в stdin — `this.lastError = null` (значение имеет только ошибка текущего промпта).
+`rpc.ts`: в `prompt(line)` перед записью в stdin — `this.lastError = null` (значение имеет только ошибка
+текущего промпта). `lastError` обязан писать только отказ транспорта: `response` с `success: false`
+(`rec.error || "rpc error"`, чтобы пустая строка тоже считалась ошибкой) и отказ запустить процесс.
+Вывод pi в stderr — в отдельное диагностическое поле `lastStderr`, этап оно не валит: предупреждения в
+stderr штатные, а ложная эскалация стоит дороже пропущенной (решение оркестратора по ревью Task 3,
+спека обновлена).
 
 `state.ts`:
 - `LoopDeps.agentError?: (a: Agent) => string | null`; `WaitDeps` тоже получает `agentError?: () => string | null` и все места сборки `WaitDeps` (`waitDeps()`, Q&A-ожидание) его прокидывают;
