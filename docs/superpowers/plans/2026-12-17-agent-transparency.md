@@ -103,7 +103,7 @@ git commit -m "feat: чтение снапшотов подагентов и у�
   export function staleDoneNote(stage: string, rows: ActorRow[], staleMs?: number): string | null;
   ```
 
-- [ ] **Step 1: Написать падающий тест** в `test/selfcheck.ts`:
+- [ ] **Step 1: Написать падающий тест** в `test/selfcheck.ts`, **дописав** его в блок Task 1 (константу `NOW` и `ad` не переопределять — второй `const` уронит весь selfcheck синтаксической ошибкой; новый каталог — `sd`):
 
 ```ts
 const sd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sess-"));
@@ -144,7 +144,7 @@ for (const st of ["done", "escalated", "aborted"]) assert.ok(staleDoneNote(st, [
 - Consumes: `subagentRows`, `lastToolFromSession`, `staleDoneNote`, `ActorRow` (Task 1–2); `panelSessionDir` (`state.ts:79`), `rpcSessionDir` (уже в `index.ts`), `capturePane`/`formatPaneTail` (`tmux.ts`).
 - Produces: внутренняя `agentRows(cwd: string, a: Agent, now: number, withTail?: boolean): ActorRow[]` в `index.ts` — одна строка про самого актёра + строки его подагентов (`who` вида `w1`, `w1/repro`; `withTail` по умолчанию `true` — снимать ли экран tmux-актёра).
 
-- [ ] **Step 1: Написать падающий тест** в конец `test/tools.ts` **своим блоком** `tools4`/`cwd4`/`out4` по образцу `tools3` (строки 102–105): общий реестр трогать нельзя, иначе поползут ассерты `dormantRpc`. В `cwd4` — задача `T-done` на этапе `done` с `agents: { worker: "w1" }` (по образцу `mk` в начале файла), в реестре `w1` (tmux, `%nope`), и свежий снапшот `panelSessionDir(cwd4,"w1")/artifacts/p1/repro-x.activity.json` со содержимым `{v:1, childId:"repro-x", ts: Date.now()-3000, toolActive:true, toolName:"bash", agentActive:true}`. Затем
+- [ ] **Step 1: Написать падающий тест** в конец `test/tools.ts` **своим блоком** `tools4`/`cwd4`/`out4` по образцу `tools3` (строки 102–105): общий реестр трогать нельзя, иначе поползут ассерты `dormantRpc`. В `cwd4` — задача `T-done` на этапе `done` с `agents: { worker: "w1" }` (по образцу `mk` в начале файла), в реестре `w1` (tmux, `%nope`), и helper `snap4(имя, содержимое, возраст_мс)`, пишущий (и возвращающий путь) `panelSessionDir(cwd4,"w1")/artifacts/p1/<имя>.activity.json` с `{v:1, childId:<имя>, ts: Date.now()-возраст, ...содержимое}`. Стартовый снапшот: `snap4("repro-x", {toolActive:true, toolName:"bash", agentActive:true}, 3000)`. Затем
 
 ```ts
 const s = await out4("pipeline_status", { id: "T-done" });
@@ -153,13 +153,17 @@ assert.match(s, /⚠ после завершения активен: w1\/repro-x
 const ag = await out4("pipeline_agents", {});
 assert.match(ag, /w1\/repro-x · bash/, "agents: подагент виден вне привязки к задаче");
 assert.ok(!ag.includes("Экран"), "agents: экран tmux-актёра не снимается (инструмент дёргают часто)");
+assert.match(ag, /w1 · мёртв/, "agents: у tmux-актёра doing из paneState, без capture-pane");
+snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
+const ag2 = await out4("pipeline_agents", {});
+assert.match(ag2, /w1\/quiet-y · думает · 70 с · снапшот молчит/, "просроченный снапшот помечен словами спека");
 ```
 
 - [ ] **Step 2: Убедиться, что тест падает** (`npm test`, нет строк `w1/repro-x` в выводе).
 
 - [ ] **Step 3: Реализовать `agentRows` в `index.ts`:** сессионный каталог актёра — `panelSessionDir(cwd, a.name)` для tmux и `rpcSessionDir(cwd, a.name)` для rpc (спящий rpc → каталога нет, `subagentRows` вернёт `[]`); строка самого актёра (`who = a.name`, `ageSec = 0`): tmux при `withTail` — `doing` из первой непустой строки `formatPaneTail(capturePane(target))`, capturePane упал → `doing: "экран не снялся"`; tmux без `withTail` — по `paneState`: `жив` / `оболочка` / `мёртв`, без tmux-вызовов; rpc — `lastToolFromSession`, нет логов → `doing: "нет данных"`, `ageSec` оттуда же. Дальше `subagentRows(sessionDir, now)`. Вне `withTail` вызовов tmux ровно ноль.
 
-- [ ] **Step 4: Вывод.** В `pipeline_status` под строкой этапа — актёры задачи (`regAgent` в `index.ts` уже есть): `  <who> · <doing>` и у строк с `ageSec > 0` дописываем ` (<ageSec> с назад)`, подагенты — с отступом `      ⌄ `; терминальный этап — отдельной строкой `staleDoneNote(t.stage, rows)`. В `pipeline_agents` — `agentRows(cwd, a, Date.now(), false)`: подагенты видны, экран не снимается.
+- [ ] **Step 4: Вывод.** В `pipeline_status` под строкой этапа — актёры задачи (`regAgent` в `index.ts` уже есть): `  <who> · <doing>` и у строк с `ageSec > 0` дописываем ` (<ageSec> с назад)`, подагенты — с отступом `      ⌄ `; у строки с `row.stale` к `doing` дописываем ` · снапшот молчит` (модуль этого не делает, см. Task 1); терминальный этап — отдельной строкой `staleDoneNote(t.stage, rows)`. В `pipeline_agents` — `agentRows(cwd, a, Date.now(), false)`: подагенты видны, экран не снимается.
 
 - [ ] **Step 5: `npm test` → PASS**, коммит `feat: живой обзор агентов и подагентов в pipeline_status и pipeline_agents`.
 
