@@ -154,6 +154,17 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
 	const ag2 = await out4("pipeline_agents", {});
 	assert.match(ag2, /w1\/quiet-y · думает · 70 с назад · снапшот молчит/, "просроченный снапшот помечен словами спека");
+	// регистрация без kind: без pane идём в split (плитка в окне conductor'а), явный tmux — как раньше.
+	// Вне tmux обе ветки различимы по тексту ошибки; в реестр ни одна не попадает (отказ до записи).
+	// TMUX_PANE счищаем явно: прогон из-под tmux иначе реально разрезал бы панель сплита.
+	const savedTmuxPane = process.env.TMUX_PANE;
+	delete process.env.TMUX_PANE;
+	const r = await out4("pipeline_register", { name: "w-split", role: "worker" });
+	assert.match(r, /TMUX_PANE/, "без pane идём в split (подсказка про $TMUX_PANE), а не «нужен pane»");
+	assert.ok(!r.includes("Для kind=tmux нужен pane"), "старая ошибка доступна только явному kind=tmux");
+	const r2 = await out4("pipeline_register", { name: "w-manual", role: "worker", kind: "tmux" });
+	assert.match(r2, /Для kind=tmux нужен pane/, "kind=tmux без pane — как раньше");
+	if (savedTmuxPane !== undefined) process.env.TMUX_PANE = savedTmuxPane;
 }
 
 console.log("tools: OK");

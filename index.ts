@@ -467,11 +467,11 @@ export default function commander(pi: ExtensionAPI) {
 		name: "pipeline_register",
 		label: "pipeline_register",
 		description:
-			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux (default): существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
+			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux: существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). По умолчанию без pane — tmux-split (видимая плитка), с pane — tmux. yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
 		parameters: Type.Object({
 			name: Type.String({ description: "Имя агента" }),
 			role: Type.String({ description: "Роль: worker | planner | judge" }),
-			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux; tmux-auto = отдельное окно, tmux-split = плитка в окне conductor'а" })),
+			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux, если дан pane, иначе tmux-split (плитка в окне conductor'а — агенты и их подагенты видны); tmux-auto = отдельное окно" })),
 			pane: Type.Optional(Type.String({ description: "tmux-панель, например %12" })),
 			model: Type.Optional(Type.String({ description: "модель (kind=rpc)" })),
 			cwd: Type.Optional(Type.String({ description: "рабочий каталог (kind=rpc; default: каталог проекта)" })),
@@ -481,7 +481,7 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const role = p.role as Role;
 			if (!ROLES.includes(role)) return text(`Неизвестная роль «${p.role}». Допустимо: ${ROLES.join(", ")}.`);
-			const kind = p.kind ?? "tmux";
+			const kind = p.kind ?? (p.pane ? "tmux" : "tmux-split");
 			let surface: Agent["surface"];
 			// bootstrap-строка одна на все kind (раньше была продублирована в двух местах)
 			const proto = ensureProtocol(cwd);
