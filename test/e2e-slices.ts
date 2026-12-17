@@ -98,4 +98,32 @@ assert.equal(killed.length, 2, "slice-агенты убиты");
 	assert.ok(fs.existsSync(path.join(repo, "sa.txt")) && fs.existsSync(path.join(repo, "sb.txt")), "повтор fan-out: слайсы смёржены в основное дерево");
 	assert.ok(!fs.existsSync(path.join(dir2, "worktrees", "sa")), "повтор fan-out: переиспользованные worktrees убраны по pass");
 }
+
+// Провал слайса человеком: раньше в эскалацию уходил сырой reason («слайс sa: dead»).
+// Тексты причин общие с обычным worker-путём (stageFailText).
+{
+	const dir3 = path.join(repo, ".pi", "pipeline", "T-sfail");
+	fs.mkdirSync(path.join(dir3, "round-1"), { recursive: true });
+	const t3: TaskState = { ...task, id: "T-sfail", dir: dir3, base_head: g("rev-parse", "HEAD").trim(), stage: "worker", round: 1, history: [] };
+	const sendTo3 = (a: Agent, line: string) => {
+		const bf = briefPath(line);
+		const rd = path.dirname(bf);
+		if (line.includes("brief-decompose")) {
+			fs.writeFileSync(path.join(rd, "slices.json"), JSON.stringify([{ name: "sa", scope: "sa.txt", brief: "x" }, { name: "sb", scope: "sb.txt", brief: "x" }]));
+			fs.writeFileSync(path.join(rd, "done-decompose"), "");
+		}
+		// slice-воркеры финальный шаг не делают: они «мёртвые» по alive ниже
+	};
+	await runTask(t3, {
+		agents,
+		sendTo: sendTo3,
+		alive: (a) => a.role !== "worker", // и основной worker, и slice-агенты — мертвы
+		notify: () => {},
+		spawnSliceWorker: async (_t, s) => ({ name: `${t3.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } }),
+		killAgent: () => {},
+	});
+	assert.equal(t3.stage, "escalated", `провал слайса: stage=${t3.stage}`);
+	assert.ok(t3.notes!.includes("мёртв (панель/процесс пропал)"), `причина человеческим текстом: ${t3.notes}`);
+	assert.ok(!/: dead\b/.test(t3.notes!), `сырого reason-токена нет: ${t3.notes}`);
+}
 console.log("e2e-slices: OK");

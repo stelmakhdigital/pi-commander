@@ -423,6 +423,21 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 	const rdOf = (n: number) => path.join(task.dir, `round-${n}`);
 	/** Причина эскалации по ошибке транспорта актёра (rpc lastError; у tmux-агента ошибки не бывает). */
 	const agentErrText = (a: Agent, role: Role): string => `агент ${a.name} (${role}): ошибка агента — ${deps.agentError?.(a) ?? "неизвестная ошибка"}`;
+	/** Человеческий текст провала worker-этапа по reason. Общий для обычного пути и
+	 *  слайсов: голый reason наружу — это «слайс sa: qa-agent-error» вместо объяснения. */
+	const stageFailText = (a: Agent, plannerA: Agent | undefined, reason: string): string => {
+		const reasons: Record<string, string> = {
+			dead: `агент ${a.name} (worker): мёртв (панель/процесс пропал)`,
+			"agent-error": agentErrText(a, "worker"),
+			"qa-loop": `worker зациклится на вопросах (> ${MAX_QA_PER_STAGE} Q&A за этап)`,
+			"no-planner": "worker ждёт ответа, но planner недоступен",
+			"qa-dead": "planner умер во время ответа на mid-round вопросы",
+			// отказ транспорта planner'а — не смерть: живой агент с ошибкой,
+			// рестартить не нужно, важен текст ошибки
+			"qa-agent-error": plannerA ? agentErrText(plannerA, "planner") : "planner: ошибка агента во время ответа на mid-round вопросы",
+		};
+		return reasons[reason] ?? reason;
+	};
 	const setStage = (s: TaskState["stage"]) => {
 		task.stage = s;
 		task.stage_started_at = new Date().toISOString();
@@ -552,7 +567,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 							// бы незамержённую работу слайсов, которую человек мог хотеть посмотреть)
 							if (!fs.existsSync(wt)) worktreeAdd(task.cwd, wt, branch, task.base_head!);
 						} catch (e) {
-							return { s, ok: false, fail: `worktree add: ${(e as Error).message}`, wt: undefined, branch: undefined };
+							return { s, ok: false, fail: `worktree add: ${(e as Error).message}`, wt: undefined, branch: undefined, agent: undefined };
 						}
 						cleanups.push({ wt, branch });
 						const agent = await spawnSlice(task, s, wt);
@@ -560,14 +575,15 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 						const srd = path.join(rd, `slice-${k + 1}`);
 						sendStage(agent, srd, "brief-slice.md", buildSliceBrief(task, s, srd, wt));
 						const w = await waitForStage(task, srd, deps, agent);
-						return { s, ok: w.ok, fail: w.ok ? undefined : w.reason === "agent-error" ? agentErrText(agent, "worker") : w.reason, wt, branch };
+						return { s, ok: w.ok, fail: w.ok ? undefined : stageFailText(agent, agentFor("planner"), w.reason), wt, branch, agent };
 					}),
 				);
 				if (checkEsc()) return;
 				// abort во время slice-работ: не эскалировать half-done и не мержить
 				if (aborted()) return stopAborted();
 				const failed = wr.filter((r) => !r.ok);
-				if (failed.length) return escalate(failed.map((r) => `слайс ${r.s.name}: ${r.fail ?? "worker не завершил этап"}`).join("; "));
+				// хвост экрана — с первого упавшего слайса (остальные в notify не влезут)
+				if (failed.length) return escalate(failed.map((r) => `слайс ${r.s.name}: ${r.fail ?? "worker не завершил этап"}`).join("; "), failed[0].agent);
 				// 3) commit worktree'ов + merge в основное дерево
 				for (const r of wr) {
 					commitAll(r.wt!, `${task.id}: слайс ${r.s.name}`);
@@ -592,19 +608,9 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 					if (w.reason === "aborted") return stopAborted();
 					if (w.reason === "escalated") { checkEsc(); return; }
 					const plannerA = agentFor("planner");
-					const reasons: Record<string, string> = {
-						dead: `агент ${worker.name} (worker): мёртв (панель/процесс пропал)`,
-						"agent-error": agentErrText(worker, "worker"),
-						"qa-loop": `worker зациклится на вопросах (> ${MAX_QA_PER_STAGE} Q&A за этап)`,
-						"no-planner": "worker ждёт ответа, но planner недоступен",
-						"qa-dead": "planner умер во время ответа на mid-round вопросы",
-						// отказ транспорта planner'а — не смерть: живой агент с ошибкой,
-						// рестартить не нужно, важен текст ошибки
-						"qa-agent-error": plannerA ? agentErrText(plannerA, "planner") : "planner: ошибка агента во время ответа на mid-round вопросы",
-					};
 					// актёр для хвоста экрана: в Q&A-провалах — planner (он отвечал), иначе worker
 					const qaFail = w.reason === "qa-dead" || w.reason === "qa-agent-error";
-					return escalate(reasons[w.reason], (qaFail ? plannerA : undefined) ?? worker);
+					return escalate(stageFailText(worker, plannerA, w.reason), (qaFail ? plannerA : undefined) ?? worker);
 				}
 			}
 

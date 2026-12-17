@@ -125,6 +125,11 @@ export default function commander(pi: ExtensionAPI) {
 	 *  наблюдению (runTask/очередь/watchdog) пробка нужна — оболочка-враппер на старте панели. */
 	const aliveRaw = (a: Agent): boolean => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
 
+	/** rpc-агент из реестра, не поднятый этим процессом conductor'а: он не мёртв, а спит —
+	 *  поднимется по требованию (pool.ensure). `dead=true` не вправе стирать его запись:
+	 *  реестр — единственный источник его жизни после рестарта conductor'а. */
+	const dormantRpc = (a: Agent): boolean => a.surface.kind === "rpc" && !rpcAgents.has(a.name);
+
 	/**
 	 * Единый корень проекта. Задачи создают инструменты (от ctx.cwd), а таймеры
 	 * очереди/watchdog его не получают: раздвоение = тихий стоп (задачи в одном
@@ -505,10 +510,13 @@ export default function commander(pi: ExtensionAPI) {
 			const reg = loadRegistry(cwd);
 			if (!reg.agents.length) return text("Реестр пуст — удалять некого.");
 			// мёртвых — сырым снимком (как pipeline_register): сразу после смерти панели
-			// пробка ещё отвечает «жив» и dead=true давало «Мёртвых агентов нет»
-			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !aliveRaw(a)) : [];
+			// пробка ещё отвечает «жив» и dead=true давало «Мёртвых агентов нет».
+			// Спящие rpc не трогаем: для них «нет процесса» — норма, а не смерть.
+			const sleeping = p.dead ? reg.agents.filter(dormantRpc) : [];
+			const sleepNote = sleeping.length ? `не тронуты (rpc ещё не подняты этим процессом conductor'а, поднимутся по требованию): ${sleeping.map((a) => a.name).join(", ")}` : "";
+			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !aliveRaw(a) && !dormantRpc(a)) : [];
 			if (p.name && !targets.length) return text(`Агент «${p.name}» не найден в реестре (pipeline_agents).`);
-			if (!p.name && !targets.length) return text(p.dead ? "Мёртвых агентов нет — реестр чистый." : "Укажи name или dead=true.");
+			if (!p.name && !targets.length) return text([p.dead ? "Мёртвых агентов нет — реестр чистый." : "Укажи name или dead=true.", sleepNote].filter(Boolean).join("\n"));
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
 			const out: string[] = [];
@@ -531,7 +539,7 @@ export default function commander(pi: ExtensionAPI) {
 				out.push(`удалён: ${a.name} (${a.role}, ${surfaceStr(a)})`);
 			}
 			saveRegistry(cwd, reg);
-			return text(out.join("\n"));
+			return text([out.join("\n"), sleepNote].filter(Boolean).join("\n"));
 		},
 		renderCall(args, theme) {
 			const what = args.name ?? (args.dead ? "все мёртвые" : "?");

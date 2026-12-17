@@ -7,7 +7,7 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { saveRegistry } from "../registry.ts";
+import { saveRegistry, loadRegistry } from "../registry.ts";
 import { readState, type TaskState } from "../state.ts";
 
 const { default: commander } = await import("../index.ts");
@@ -92,6 +92,27 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	saveRegistry(cwd2, { agents: [{ name: "d1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
 	assert.ok((await out2("pipeline_remove", { dead: true })).includes("удалён: d1"), "remove dead=true: умершая панель удалена с первого вызова (без переэскалации пробкой)");
 	assert.ok(!(await out2("pipeline_agents", {})).includes("d1"), "remove dead=true: его нет в реестре");
+}
+
+// Спящий rpc-агент (записан в реестр, процесса нет) — не мёртвый: после рестарта
+// conductor'а он поднимается по требованию, а dead=true стирал именно запись в
+// реестре — единственный источник его жизни. Отдельный cwd: pipeline_agents
+// поднимал бы rpc-процессы, в тесте они не нужны.
+{
+	const tools3 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commander({ registerTool: (t: { name: string }) => tools3.set(t.name, t as never), on: () => {} } as never);
+	const cwd3 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-dormant-"));
+	const out3 = async (name: string, p: object) => (await tools3.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd3 })).content[0].text;
+	saveRegistry(cwd3, {
+		agents: [
+			{ name: "d3", role: "worker", surface: { kind: "tmux", target: "%nope" } },
+			{ name: "r3", role: "planner", surface: { kind: "rpc", cwd: cwd3 } },
+		],
+	});
+	const r3 = await out3("pipeline_remove", { dead: true });
+	assert.ok(r3.includes("удалён: d3"), "remove dead=true: мёртвая панель удалена");
+	assert.ok(r3.includes("не тронуты") && r3.includes("r3"), "remove dead=true: спящий rpc назван нетронутым");
+	assert.ok(loadRegistry(cwd3).agents.some((a) => a.name === "r3"), "remove dead=true: запись спящего rpc цела");
 }
 
 console.log("tools: OK");
