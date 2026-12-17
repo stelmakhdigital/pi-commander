@@ -23,9 +23,10 @@ export const SHELL_CMDS: Set<string> = new Set([
 ]);
 
 /** Панель жива, если не мертва и в ней крутится НЕ оболочка (pane_busy не используем:
- *  tmux 3.x отдаёт пустую строку). */
+ *  tmux 3.x отдаёт пустую строку). Префикс «-» — login-оболочка: tmux показывает её как
+ *  argv[0] с дефисом («-zsh», «-bash»), каким бы именем она ни продолжалась. */
 export function paneLooksAlive(dead: boolean, cmd: string): boolean {
-	return !dead && !SHELL_CMDS.has(cmd);
+	return !dead && !cmd.startsWith("-") && !SHELL_CMDS.has(cmd);
 }
 
 /** Состояние панели одним вызовом; бросает, если панели нет. */
@@ -62,10 +63,12 @@ export function debouncedAlive(snapshot: (target: string) => boolean): (target: 
 }
 
 /** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
- *  вырезаны (одинарные ломают кавычение строки в tmux). */
+ *  вырезаны (одинарные ломают кавычение строки в tmux). Каталог сессий — в одинарных
+ *  кавычках: tmux исполняет команду через оболочку, путь с пробелом без кавычек бита. */
 export function piPanelCmd(o: { sessionDir?: string; yolo?: boolean; boot: string }): string {
-	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", o.sessionDir] : []), ...(o.yolo ? ["--yolo"] : [])];
-	return flags.join(" ") + " '" + o.boot.replace(/'/g, "") + "'";
+	const sq = (s: string) => "'" + s.replace(/'/g, "") + "'";
+	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", sq(o.sessionDir)] : []), ...(o.yolo ? ["--yolo"] : [])];
+	return flags.join(" ") + " " + sq(o.boot);
 }
 
 /** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.

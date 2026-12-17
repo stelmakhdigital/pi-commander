@@ -440,6 +440,9 @@ try {
 assert.equal(paneLooksAlive(false, "node"), true, "tmux: панель с процессом pi жива");
 assert.equal(paneLooksAlive(false, "pi"), true, "tmux: pi вложенной оболочкой — жив");
 assert.equal(paneLooksAlive(false, "zsh"), false, "tmux: оболочка вместо pi = агент мёртв");
+// login-оболочку tmux показывает как argv[0] с дефисом: «-zsh» — тоже оболочка, не агент
+assert.equal(paneLooksAlive(false, "-zsh"), false, "tmux: login-оболочка (-zsh) = агент мёртв");
+assert.equal(paneLooksAlive(false, "-bash"), false, "tmux: login-оболочка (-bash) = агент мёртв");
 assert.equal(paneLooksAlive(true, "node"), false, "tmux: pane_dead=1 = мёртв");
 assert.ok(SHELL_CMDS.has("bash") && SHELL_CMDS.has("-"), "tmux: список оболочек полон");
 
@@ -468,8 +471,19 @@ assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёрт
 // команда запуска панели: --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
 assert.equal(
 	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
-	"pi --session-dir /tmp/sess --yolo 'Бутстрап важно'",
+	"pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
 	"панель: флаги до промпта, вложенные кавычки вырезаны",
+);
+// tmux исполняет команду через оболочку: путь каталога с пробелом без кавычек = бита панель
+assert.equal(
+	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions", boot: "b" }),
+	"pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
+	"панель: путь с пробелом в одинарных кавычках (кавычки из самого пути вырезаны)",
+);
+assert.equal(
+	piPanelCmd({ sessionDir: "/tmp/it's", boot: "b" }),
+	"pi --session-dir '/tmp/its' 'b'",
+	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
 );
 assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
