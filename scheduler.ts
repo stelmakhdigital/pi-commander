@@ -26,6 +26,8 @@ export interface AgentPool {
 	/** slice-воркер в worktree (слайсы conductor поднимает сам) */
 	spawnSliceWorker(task: TaskState, s: Slice, wt: string, model?: string): Promise<Agent>;
 	killAgent(a: Agent): void;
+	/** последняя ошибка транспорта агента (rpc: `response.success === false`); tmux — null */
+	agentError?(a: Agent): string | null;
 }
 
 export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: string; planner?: string; judge?: string }): { agents: Agent[]; problems: string[] } {
@@ -94,6 +96,7 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 			return pool.spawnSliceWorker(task, s, wt, model);
 		},
 		killAgent: (a) => pool.killAgent(a),
+		agentError: (a) => pool.agentError?.(a) ?? null,
 	};
 }
 

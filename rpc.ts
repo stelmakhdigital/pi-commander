@@ -96,6 +96,9 @@ export class RpcAgent {
 	/** Отправить сообщение (аналог send-keys для tmux). Можно и многострочное. */
 	prompt(text: string): void {
 		if (!this.alive) throw new Error("rpc agent dead");
+		// Новый промпт — ошибка прошлого запуска не должна валить текущий этап
+		// (спека: порог — ошибка после начала этапа).
+		this.lastError = null;
 		// Новый prompt — предыдущий «turn завершён» больше ничего не значит: без сброса
 		// watchdog считал бы settled со времени прошлого ответа и нюдж ушёл бы сразу.
 		this.lastSettledAt = null;

@@ -107,4 +107,24 @@ assert.equal(t3.stage, "escalated", `T-esc stage=${t3.stage}`);
 assert.ok((t3.notes ?? "").includes("watchdog") && (t3.notes ?? "").includes("нет нового прогресса"), "T-esc notes: причина watchdog");
 assert.equal(n3.length, 0, "T-esc: двойного notify нет (уведомил watchdog)");
 console.log("e2e watchdog-escalation: OK");
+
+// ошибка rpc-агента: транспорт вернул success:false — этап валится на первом же полле,
+// не дожидаясь жёсткого таймаута; эскалация с текстом ошибки в notes
+const dir4 = path.join(cwd, "T-err");
+fs.mkdirSync(path.join(dir4, "round-1"), { recursive: true });
+const t4: TaskState = { id: "T-err", dir: dir4, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n4: string[] = [];
+const p4 = runTask(t4, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	// worker «упал» до финального шага: отчёт есть, done-worker — нет
+	sendTo: (a) => { if (a.role === "worker") fs.writeFileSync(path.join(dir4, "round-1", "worker-report.md"), "# r\n## Статус: упал\n"); },
+	alive: () => true,
+	notify: (t) => n4.push(t),
+	agentError: (a) => (a.role === "worker" ? "provider: 429 rate limit" : null),
+});
+await Promise.race([p4, new Promise((_, rej) => setTimeout(() => rej(new Error("ошибка агента не уронила этап")), 6_000))]);
+assert.equal(t4.stage, "escalated", `T-err stage=${t4.stage}`);
+assert.ok((t4.notes ?? "").includes("429"), "T-err notes: текст ошибки агента");
+assert.ok(n4.some((t) => t.includes("T-err") && t.includes("ESCALATION")), "T-err: пользователь уведомлён");
+console.log("e2e agent-error: OK");
 console.log("e2e: OK (" + sent.length + " сообщений, " + task.history.map((h) => h.verdict).join("→") + ")");

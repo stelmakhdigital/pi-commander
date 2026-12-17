@@ -3,7 +3,7 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, requestEscalation, readEscalation, type Agent, type Issue, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
@@ -555,6 +555,21 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 		}
 	}
 	fs.rmSync(scwd, { recursive: true });
+}
+
+// ошибка rpc-агента валит этап сразу (waitForStage ждал бы done-файла вечно — гонка с таймаутом)
+{
+	const withTimeout = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<{ reason: "timeout" }>((r) => setTimeout(() => r({ reason: "timeout" }), ms))]);
+	const ecwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-agenterr-"));
+	const edir = path.join(ecwd, ".pi", "pipeline", "T-aerr");
+	fs.mkdirSync(path.join(edir, "round-1"), { recursive: true });
+	const etask: TaskState = { id: "T-aerr", dir: edir, base_head: null, cwd: ecwd, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w" }, started_at: "", stage_started_at: "" };
+	const eactor: Agent = { name: "w", role: "worker", surface: { kind: "rpc" } };
+	const edeps: LoopDeps = { agents: [eactor], sendTo: () => {}, alive: () => true, notify: () => {}, agentError: () => "provider: 429 rate limit" };
+	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), edeps, eactor), 5000))?.reason, "agent-error", "waitForStage: ошибка агента = провал этапа");
+	// done-файл важнее ошибки: агент ошибся, но финальный шаг сделал
+	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
+	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
 }
 
 console.log("selfcheck: OK");
