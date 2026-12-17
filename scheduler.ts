@@ -103,7 +103,8 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 export interface SchedulerDeps {
 	cwd: string;
 	pool: AgentPool;
-	/** уже запущенные в этом процессе id (не запускать дважды) */
+	/** id задач с живым раннером в этом процессе (не запускать дважды; раннер
+	 *  снимает свой id по завершении, снятый с диска каталог убирает tickQueue) */
 	launched: Set<string>;
 	notify: (t: string) => void;
 	/** эскалация вне runTask (файл + состояние + уведомление) */
@@ -115,15 +116,13 @@ export function tickQueue(d: SchedulerDeps): void {
 	try {
 		// один обход каталога на тик (раньше — по одному на каждую queued-задачу)
 		const all = taskHistory(d.cwd);
-		// уборка id в терминальном состоянии (и удалённых задач): без неё возврат
-		// в очередь (pipeline_retry) бессилен — очередь пропускает id, всё ещё
-		// числящийся запущенным. Обход по уже прочитанному all, нового скана нет.
+		// уборка id снятых с диска задач: launched = «есть живой раннер», живые id
+		// снимаются сами finally ниже, терминальный stage тут не проверяем —
+		// id может принадлежать ещё сворачивающемуся раннеру (гонка abort→retry).
+		// Обход по уже прочитанному all, нового скана каталога нет.
 		if (d.launched.size) {
-			const byId = new Map(all.map((t) => [t.id, t]));
-			for (const id of [...d.launched]) {
-				const t = byId.get(id);
-				if (!t || t.stage === "done" || t.stage === "escalated" || t.stage === "aborted") d.launched.delete(id);
-			}
+			const ids = new Set(all.map((t) => t.id));
+			for (const id of d.launched) if (!ids.has(id)) d.launched.delete(id);
 		}
 		for (const t of all.filter((x) => x.stage === "queued")) {
 			if (d.launched.has(t.id)) continue;
@@ -141,19 +140,21 @@ export function tickQueue(d: SchedulerDeps): void {
 			}
 			const busy = holderFrom(all, d.launched, t.id);
 			if (agents.some((a) => busy.has(a.name))) continue; // ещё заняты — ждём
-			d.launched.add(t.id);
 			// без этого старт из очереди невидим: пользователь видел «поставлен в очередь»,
 			// а следующее сообщение — только финальный вердикт
 			d.notify(`[commander] ${t.id}: старт из очереди — round ${t.round} → ${t.mode === "sliced" ? "decompose" : "worker"}.`);
-			runTask(t, makeDeps(t, agents, d.pool, d.notify)).catch((err) => d.notify(`[commander] ${t.id}: ОШИБКА: ${(err as Error)?.message ?? err}`));
+			launchTask(t, agents, d.pool, d.notify, d.launched);
 		}
 	} catch (e) {
 		d.notify(`[commander] очередь: ошибка: ${(e as Error).message ?? e}`);
 	}
 }
 
-/** Запуск задачи: mark-launched + runTask с общими deps (прямой старт из pipeline_run). */
+/** Запуск задачи: mark-launched + runTask с общими deps (прямой старт из pipeline_run).
+ *  По завершении раннера id снимается — launched означает «живой раннер». */
 export function launchTask(task: TaskState, agents: Agent[], pool: AgentPool, notify: (t: string) => void, launched: Set<string>): void {
 	launched.add(task.id);
-	runTask(task, makeDeps(task, agents, pool, notify)).catch((err) => notify(`[commander] ${task.id}: ОШИБКА: ${(err as Error)?.message ?? err}`));
+	runTask(task, makeDeps(task, agents, pool, notify))
+		.catch((err) => notify(`[commander] ${task.id}: ОШИБКА: ${(err as Error)?.message ?? err}`))
+		.finally(() => launched.delete(task.id));
 }

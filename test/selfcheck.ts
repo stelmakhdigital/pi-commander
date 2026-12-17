@@ -484,7 +484,8 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 	const escalated: string[] = [];
 	const schedDeps = (pool: import("../scheduler.ts").AgentPool, launched: Set<string>) =>
 		({ cwd: scwd, pool, launched, notify: () => {}, escalate: (t: TaskState, r: string) => { escalated.push(`${t.id}:${r}`); (t as any).stage = "escalated"; (t as any).notes = r; fs.writeFileSync(path.join(t.dir, "state.json"), JSON.stringify(t)); } });
-	tickQueue(schedDeps(mkPool(), new Set()));
+	const liveLaunched = new Set<string>();
+	tickQueue(schedDeps(mkPool(), liveLaunched));
 	// ждём завершения фонового runTask (фейки пишут артефакты синхронно — секунды)
 	let stage = "";
 	for (let k = 0; k < 100; k++) {
@@ -493,9 +494,13 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 		await new Promise((r) => setTimeout(r, 100));
 	}
 	assert.equal(stage, "done", "scheduler: очередь запустила живую задачу, цикл дошёл до pass");
+	assert.ok(!liveLaunched.has("T-s1"), "scheduler: id свёрнувшегося раннера убран из launched");
+	// launched чистится по исчезновению задачи с диска (каталог снят); терминальный
+	// stage здесь не проверяется — его id снимает сам свернувшийся раннер (finally)
+	fs.rmSync(path.join(scwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
 	const doneLaunched = new Set(["T-s1"]);
 	tickQueue(schedDeps(mkPool(), doneLaunched));
-	assert.ok(!doneLaunched.has("T-s1"), "scheduler: id завершённой задачи убран из launched");
+	assert.ok(!doneLaunched.has("T-s1"), "scheduler: id снятой с диска задачи убран из launched");
 	// judge мёртв → эскалация без запуска
 	mkTask("T-s2", { worker: "sw", planner: "sp", judge: "sj" });
 	tickQueue(schedDeps(mkPool(["sj"]), new Set()));

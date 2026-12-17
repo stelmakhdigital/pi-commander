@@ -591,8 +591,10 @@ export default function commander(pi: ExtensionAPI) {
 				return text(`Задача ${p.id} не эскалирована (stage=${t.stage}) — продолжить можно только остановленную или эскалированную.`);
 			fs.rmSync(path.join(t.dir, ESCALATE_FILE), { force: true });
 			fs.rmSync(path.join(t.dir, ABORT_FILE), { force: true });
-			// prune в tickQueue подстрахует на следующем тике, здесь — чтобы не ждать
-			launched.delete(p.id);
+			// из launched id НЕ убираем: если старый раннер ещё сворачивается (между
+			// abort/эскалацией и retry прошёл меньше POLL_MS, и он ещё не отполнил
+			// маркер), очередь подождёт его сама — launchTask снимет id по завершении,
+			// второго раннера на той же задаче не будет
 			t.stage = "queued";
 			t.stage_started_at = new Date().toISOString();
 			saveState(t);

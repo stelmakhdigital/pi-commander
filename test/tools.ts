@@ -68,5 +68,16 @@ assert.equal(readState(cwd, "T-esc")?.stage, "queued", "retry: stage=queued");
 assert.ok(!fs.existsSync(path.join(cwd, ".pi", "pipeline", "T-esc", ".escalate")), "retry: .escalate снят");
 assert.ok((await out("pipeline_retry", { id: "T-d" })).includes("не эскалирована"), "retry: завершённую задачу не перезапускает");
 assert.ok((await out("pipeline_retry", { id: "T-nope" })).includes("не найдена"), "retry: неизвестный id");
+// retry остановленной задачи: .abort снят, задача снова в очереди
+mk("T-ab", "aborted");
+fs.writeFileSync(path.join(cwd, ".pi", "pipeline", "T-ab", ".abort"), "");
+assert.ok((await out("pipeline_retry", { id: "T-ab" })).includes("в очереди"), "retry: остановленная задача вернулась в очередь");
+assert.ok(!fs.existsSync(path.join(cwd, ".pi", "pipeline", "T-ab", ".abort")), "retry: .abort снят");
+{
+	const r = readState(cwd, "T-esc")!;
+	assert.equal(r.round, 1, "retry: раунд сохранён");
+	assert.equal(r.history.length, 1, "retry: история раундов сохранена");
+}
+assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эскалирована (stage=queued)"), "retry: уже queued задачу вторично не перезапускаем");
 
 console.log("tools: OK");
