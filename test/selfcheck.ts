@@ -235,7 +235,10 @@ await wd.tick(wdcwd, whooks); // → авто-эскалация, без нов�
 assert.equal(sent.length, 2, "watchdog: после эскалации nudge'ов нет");
 assert.equal(noted.length, 1, "watchdog: эскалация уведомлена");
 assert.ok(noted[0].includes("WATCHDOG") && noted[0].includes("T-wd"), "watchdog: текст эскалации");
-assert.ok(noted[0].includes("budaev@host"), "watchdog: в эскалации есть хвост экрана tmux-актёра");
+assert.ok(
+	noted[0].includes("Экран w1: pi закончился | budaev@host ~ %"),
+	"watchdog: эскалация использует хвост экрана актёра (транспорт не фильтрует)",
+);
 assert.equal(readState(wdcwd, "T-wd")?.stage, "escalated", "watchdog: stage=escalated на диске");
 assert.ok(readEscalation(wtask), "watchdog: .escalate-файл с причиной");
 await wd.tick(wdcwd, whooks); // после эскалации — тишина
@@ -311,8 +314,42 @@ assert.equal(sent4.length, 1, "ping-pong: то же содержимое — п�
 	assert.equal(readState(wdcwd6, "T-stale")?.stage, "done", "watchdog: завершённую задачу эскалация не затирает");
 	assert.equal(noted6.length, 0, "watchdog: ложного WATCHDOG-уведомления по done-задаче нет");
 	fs.writeFileSync(path.join(wdir6, "state.json"), JSON.stringify(stale)); // снова активная
-	(wd as any).escalate(stale, { ...whooks, notify: (t: string) => noted6.push(t) }, "тест");
+	// хук снят: эскалация без paneTail (панели нет / не снялась) обязана уведомлять и без хвоста
+	(wd as any).escalate(stale, { ...whooks, paneTail: undefined, notify: (t: string) => noted6.push(t) }, "тест");
 	assert.equal(readState(wdcwd6, "T-stale")?.stage, "escalated", "watchdog: активную задачу эскалация останавливает");
+	assert.equal(noted6.length, 1, "watchdog: эскалация без paneTail-хука уведомляет");
+	assert.ok(!noted6[0].includes("Экран"), "watchdog: без хука в уведомлении нет хвоста экрана");
+}
+
+// escalate: суффикс «Экран <name>: <хвост>.» склеивается по всем актёрам с непустым хвостом,
+// null/пустой хвост (панели нет / не снялась) пропускается
+{
+	const wdj = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wdtail-"));
+	const wdirj = path.join(wdj, ".pi", "pipeline", "T-tails");
+	fs.mkdirSync(path.join(wdirj, "round-1"), { recursive: true });
+	const tailsTask: TaskState = { ...wtask, id: "T-tails", dir: wdirj, cwd: wdj };
+	fs.writeFileSync(path.join(wdirj, "state.json"), JSON.stringify(tailsTask));
+	const notedTails: string[] = [];
+	const aRpc: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
+	const aPanel: Agent = { name: "p1", role: "planner", surface: { kind: "tmux", target: "%9" } };
+	const aGone: Agent = { name: "j1", role: "judge", surface: { kind: "tmux", target: "%10" } };
+	(wd as any).escalate(
+		tailsTask,
+		{
+			...whooks,
+			actors: () => [aRpc, aPanel, aGone],
+			// w1/p1 — хвосты есть (в т.ч. многострочный), j1 — null (панели уже нет)
+			paneTail: (a: Agent) => (a.name === "w1" ? "x\n\n  \ny" : a.name === "p1" ? "pi упал\nuser@host %" : null),
+			notify: (t: string) => notedTails.push(t),
+		},
+		"тест",
+	);
+	assert.equal(notedTails.length, 1, "tails: эскалация уведомлена");
+	assert.ok(
+		notedTails[0].includes("Экран w1: x | y. Экран p1: pi упал | user@host %."),
+		"tails: два хвоста склеены через пробел, каждый «Экран <name>: <хвост>.»",
+	);
+	assert.ok(!notedTails[0].includes("Экран j1"), "tails: null-хвост (панель не снялась) не попадает в уведомление");
 }
 
 // watchdog: rpc-актёр завершил turn, а done-файла нет → нюдж без idle-порога,
