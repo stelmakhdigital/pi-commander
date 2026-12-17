@@ -231,11 +231,20 @@ export default function commander(pi: ExtensionAPI) {
 
 	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
 	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
-	 *  по запросу человека) снимает экран tmux-панели; withTail=false — ни одного вызова
-	 *  tmux, живность по paneState. Мёртвый/спящий актёр не бросает: нет экрана/логов —
+	 *  по запросу человека) снимает экран tmux-панели (capture-pane); withTail=false —
+	 *  capture-pane нет: состояние панели берётся из переданного `pane` (уже снятый
+	 *  вызывающим код снимок — иначе на актёра приходилось два `list-panes`), без `pane`
+	 *  снимает сама одним `list-panes`. Мёртвый/спящий актёр не бросает: нет экрана/логов —
 	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
 	 *  Пригодился Task 5: LoopDeps.activityNote собирает нотку уведомлений через noteRows. */
-	const agentRows = (cwd: string, a: Agent, now: number, withTail = true): ActorRow[] => {
+	const tmuxSnap = (target: string): { dead: boolean; cmd: string } => {
+		try {
+			return paneState(target);
+		} catch {
+			return { dead: true, cmd: "" }; // панели нет / tmux упал — для обзора это мёртвая панель
+		}
+	};
+	const agentRows = (cwd: string, a: Agent, now: number, withTail = true, pane?: { dead: boolean; cmd: string } | null): ActorRow[] => {
 		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
 		let doing: string;
 		let ageSec = 0;
@@ -244,11 +253,10 @@ export default function commander(pi: ExtensionAPI) {
 				// первая непустая строка хвоста экрана; упавший capturePane даёт "" — та же строка, что и пустая панель
 				doing = formatPaneTail(capturePane(a.surface.target)).split(" | ")[0] || "экран не снялся";
 			} else {
-				doing = "мёртв"; // нет tmux / нет панели — list-panes бросает
-				try {
-					const s = paneState(a.surface.target);
-					if (!s.dead) doing = paneLooksAlive(false, s.cmd) ? "жив" : "оболочка";
-				} catch {}
+				// панель вторым разом не читаем: состояние — уже снятый вызывающим код снимок
+				// (pipeline_agents зовёт paneState строкой выше), без него — один list-panes здесь
+				const s = pane ?? tmuxSnap(a.surface.target);
+				doing = !s.dead ? (paneLooksAlive(false, s.cmd) ? "жив" : "оболочка") : "мёртв";
 			}
 		} else {
 			const tool = lastToolFromSession(sessionDir, now); // спящий rpc / нет логов — null
@@ -275,8 +283,8 @@ export default function commander(pi: ExtensionAPI) {
 
 	/** Строки для нотки «после завершения активен»: подагенты (возраст есть всегда) и
 	 *  rpc-актёр, если у него есть лог. Собственную строку tmux-актёра не вычисляем
-	 *  вообще: agentRows позвала бы paneState → tmux list-panes, а в нотке tmux-актёр не
-	 *  участвует (хвост экрана без отметки времени) — отсюда ноль tmux-вызовов и у хука.
+	 *  вообще: в нотке tmux-актёр не участвует (хвост экрана без отметки времени) —
+	 *  отсюда ноль tmux-вызовов и у хука.
 	 *  Если rows переданы (показания, которые pipeline_status уже напечатал) — только
 	 *  фильтруем их: второй читки лога/снапшотов нет, показаний на вызов ровно одни. */
 	const noteRows = (cwd: string, t: TaskState, now: number, rows?: ActorRow[]): ActorRow[] => {
@@ -580,12 +588,17 @@ export default function commander(pi: ExtensionAPI) {
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
 			const lines = reg.agents.flatMap((a) => {
-				const ok = alive(a);
+				// одно снятие list-panes на актёра: снимок питает и шапку, и строку активности
+				// (раньше agentRows(..., false) звала paneState вторым разом). В шапке — сырой
+				// снимок без пробки debouncedAlive, как в pipeline_register: на вопрос человека
+				// верен немедленный ответ, а не «первое мёртв ещё жив»
+				const snap = a.surface.kind === "tmux" ? tmuxSnap(a.surface.target) : null;
+				const ok = snap ? paneLooksAlive(snap.dead, snap.cmd) : alive(a);
 				const b = busy.get(a.name);
 				return [
 					`${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`,
 					// подагенты видны вне привязки к задаче; экран не снимаем — инструмент дёргают часто
-					...activityBlock(agentRows(cwd, a, Date.now(), false)),
+					...activityBlock(agentRows(cwd, a, Date.now(), false, snap)),
 				];
 			});
 			const active = all.filter(isActive);
