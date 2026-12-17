@@ -212,10 +212,12 @@ git commit -m "ошибка агента валит этап вместо ожи
 `test/selfcheck.ts`, в существующий блок scheduler (после ассерта «очередь запустила живую задачу… дошёл до pass»):
 
 ```ts
-const doneLaunched = new Set(["T-s1"]);
-tickQueue(schedDeps(mkPool(), doneLaunched));
-assert.ok(!doneLaunched.has("T-s1"), "scheduler: id завершённой задачи убран из launched");
+fs.rmSync(path.join(cwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
+tickQueue(schedDeps(mkPool(), new Set(["T-s1"])));
+assert.ok(!doneLaunched.has("T-s1"), "scheduler: id снятой с диска задачи убран из launched");
 ```
+
+(точное имя переменной окружения каталога — как в существующем блоке; смысл: `launched` чистится по исчезновению задачи, а не по терминальной стадии —terminal-стадийный id снимает `launchTask.finally`.)
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
@@ -224,7 +226,9 @@ Expected: FAIL — id остаётся в `launched`.
 
 - [ ] **Step 3: Реализовать prune**
 
-`scheduler.ts`, в начале `tickQueue` (после `const all = taskHistory(d.cwd)`): удалить из `d.launched` каждый id, которого нет в `all` или чья задача имеет терминальный `stage` (`done`/`escalated`/`aborted`). Обход — по уже прочитанному `all`, нового скана каталога нет.
+`scheduler.ts`, два шага:
+- `launchTask`: убрать id из `launched` по завершении `runTask` — `.finally(() => launched.delete(task.id))`. Значение `launched` теперь точное: «у этого процесса есть живой раннер задачи».
+- в начале `tickQueue` (после `const all = taskHistory(d.cwd)`): удалить из `d.launched` id задач, которых больше нет в `all` (каталог снят с диска). Обход — по уже прочитанному `all`, нового скана каталога нет. Ветка «stage терминальный» НЕ нужна: раннер сам снимет id, когда свернётся.
 
 - [ ] **Step 4: Написать падающие тесты на `pipeline_retry`**
 
@@ -249,7 +253,7 @@ Expected: FAIL — `pipeline_retry` не зарегистрирован.
 
 `state.ts`: `export const ESCALATE_FILE = ".escalate";` (константа уже есть внутри модуля — добавить `export`).
 
-`index.ts`, рядом с `pipeline_abort`: `pi.registerTool({ name: "pipeline_retry", ... parameters: Type.Object({ id: Type.String({ description: "id задачи (pipeline_status)" }) }) })`. Логика: `readState(cwd, p.id)`; нет → `Задача <id> не найдена (pipeline_status).`; `stage` не в `["escalated","aborted"]` → `Задача <id> не эскалирована (stage=<stage>) — продолжить можно только остановленную или эскалированную.`; иначе `fs.rmSync` с `force: true` для `.escalate` и `ABORT_FILE`, `launched.delete(p.id)` (prune из Task 4 шага 3 подстрахует на следующем тике), `stage = "queued"`, `stage_started_at = new Date().toISOString()`, `saveState`, ответ: `<id> снова в очереди (round <N>; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`
+`index.ts`, рядом с `pipeline_abort`: `pi.registerTool({ name: "pipeline_retry", ... parameters: Type.Object({ id: Type.String({ description: "id задачи (pipeline_status)" }) }) })`. Логика: `readState(cwd, p.id)`; нет → `Задача <id> не найдена (pipeline_status).`; `stage` не в `["escalated","aborted"]` → `Задача <id> не эскалирована (stage=<stage>) — продолжить можно только остановленную или эскалированную.`; иначе `fs.rmSync` с `force: true` для `.escalate` и `ABORT_FILE`, `stage = "queued"` (из `launched` id НЕ удалять: если старый раннер ещё сворачивается, очередь подождёт его сама и не поднимет второй раннер той же задачи), `stage_started_at = new Date().toISOString()`, `saveState`, ответ: `<id> снова в очереди (round <N>; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`
 
 - [ ] **Step 7: Прогнать тесты и закоммитить**
 
