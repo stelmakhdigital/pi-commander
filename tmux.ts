@@ -14,10 +14,30 @@ export function sendLine(pane: string, line: string): void {
 	tmux("send-keys", "-t", pane, "Enter");
 }
 
+/** Имена оболочек в pane_current_command: панель с оболочкой вместо pi = агент мёртв.
+ *  "-" — login-оболочка (tmux показывает её так). Дополняется env PI_CMDER_SHELLS
+ *  (через запятую) — тот же приём, что env-пороги в wdConfig. */
+export const SHELL_CMDS: Set<string> = new Set([
+	"zsh", "bash", "sh", "fish", "login", "dash", "-",
+	...(process.env.PI_CMDER_SHELLS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+]);
+
+/** Панель жива, если не мертва и в ней крутится НЕ оболочка (pane_busy не используем:
+ *  tmux 3.x отдаёт пустую строку). */
+export function paneLooksAlive(dead: boolean, cmd: string): boolean {
+	return !dead && !SHELL_CMDS.has(cmd);
+}
+
+/** Состояние панели одним вызовом; бросает, если панели нет. */
+export function paneState(pane: string): { dead: boolean; cmd: string } {
+	const [deadField, cmdField = ""] = tmux("list-panes", "-t", pane, "-F", "#{pane_dead} #{pane_current_command}").split("\n")[0].split(" ");
+	return { dead: deadField === "1", cmd: cmdField };
+}
+
 export function isAlive(pane: string): boolean {
 	try {
-		tmux("list-panes", "-t", pane, "-F", "#{pane_id}");
-		return true;
+		const s = paneState(pane);
+		return paneLooksAlive(s.dead, s.cmd);
 	} catch {
 		return false;
 	}

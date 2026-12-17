@@ -9,6 +9,7 @@ import { LineBuffer } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
+import { paneLooksAlive, SHELL_CMDS } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -391,6 +392,14 @@ try {
 } finally {
 	fs.rmSync(tmpT, { recursive: true });
 }
+
+// живость tmux-панели: оболочка вместо pi = агент мёртв, процесс pi (в т.ч. вложенной
+// оболочкой) = жив; pane_dead=1 — мёртв независимо от команды
+assert.equal(paneLooksAlive(false, "node"), true, "tmux: панель с процессом pi жива");
+assert.equal(paneLooksAlive(false, "pi"), true, "tmux: pi вложенной оболочкой — жив");
+assert.equal(paneLooksAlive(false, "zsh"), false, "tmux: оболочка вместо pi = агент мёртв");
+assert.equal(paneLooksAlive(true, "node"), false, "tmux: pane_dead=1 = мёртв");
+assert.ok(SHELL_CMDS.has("bash") && SHELL_CMDS.has("-"), "tmux: список оболочек полон");
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.
