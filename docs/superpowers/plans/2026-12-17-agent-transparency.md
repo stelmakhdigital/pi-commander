@@ -203,39 +203,34 @@ assert.match(r2, /Для kind=tmux нужен pane/, "kind=tmux без pane — 
 ### Task 5: Нотка об активности в уведомлении о завершении
 
 **Files:**
-- Modify: `activity.ts` (актёру tmux — возраст из его session-лога)
-- Modify: `index.ts` (`agentRows`, общий хелпер «строки для нотки», `loopDeps`: проводка `activityNote`, `pipeline_status`)
 - Modify: `state.ts` (`LoopDeps`, места `notify` у PASS/ESCALATION/aborted)
+- Modify: `index.ts` (`noteRows`: общий обход актёров, `loopDeps`: проводка `activityNote`)
 - Modify: `README.md`, `roadmap.md`
-- Test: `test/e2e.ts`, `test/tools.ts`
+- Test: `test/e2e.ts`
 
 **Interfaces:**
-- Consumes: `staleDoneNote`, `subagentRows`, `lastToolFromSession`, `agentRows`, `activityBlock` (Task 1–3; в `state.ts` — только через хук, `state.ts` не импортирует `activity.ts`).
-- Produces: `LoopDeps.activityNote?: (task: TaskState) => string | null`; внутренняя `noteRows(cwd: string, t: TaskState, now: number): ActorRow[]` в `index.ts` (её зовут и `pipeline_status`, и хук).
+- Consumes: `staleDoneNote`, `agentRows`, `regAgent` (Task 1–3; в `state.ts` — только через хук, `state.ts` не импортирует `activity.ts`).
+- Produces: `LoopDeps.activityNote?: (task: TaskState) => string | null`; внутренняя `noteRows(cwd: string, t: TaskState, now: number): ActorRow[]` в `index.ts` (зовут и `pipeline_status`, и хук).
 
-- [ ] **Step 1: Написать падающий тест на датированного tmux-актёра** в `test/tools.ts` (блок `tools4`). Сейчас в нотку попадают только rpc-актёр и подагенты (`index.ts:426`), поэтому главный сценарий пользователя — «задача в `done`, а основной worker доламывает» — молчит. Фикстура: в `panelSessionDir(cwd4,"w1")` свежий `X.jsonl` с одной tool-строкой (`{message:{content:[{type:"toolCall",name:"edit",arguments:{}}]}}`), `fs.utimesSync` на `Date.now() - 12_000`; затем
+**Решение пользователя (2026-12-17, строго по спеку):** возраст основного tmux-worker'а из session-лога **не** берём. Занятость tmux-актёра — хвост экрана, он без отметки времени, поэтому в нотку «после завершения активен» он не попадает; нотка покрывает подагентов (снапшоты) и rpc-актёров (их логи). `agentRows` в этой задаче не меняется.
 
-```ts
-const s2 = await out4("pipeline_status", { id: "T-done" });
-assert.match(s2, /⚠ после завершения активен: w1 · edit \(12 с назад\)/,
-  "основной tmux-worker с свежим логом сессии попадает в нотку");
-```
+- [ ] **Step 1: Вынести общий обход.** В `index.ts` — `noteRows(cwd, t, now)`: по уникальным именам из `t.agents` → `regAgent` → `agentRows(cwd, a, now, false)` (без `capture-pane`), отфильтровать так же, как сейчас в `pipeline_status` (`index.ts:426-428`: строка актёра — только rpc с логом, подагенты — все). `pipeline_status` должен звать `noteRows` вместо собственного цикла; вывод `activityBlock` остаётся своим (там актёр печатается всегда).
 
-- [ ] **Step 2: Убедиться, что тест падает** (`npm test`, в выводе `⚠` нет — tmux-актёр в нотку не проходит).
+- [ ] **Step 2: Тест на unchanged-поведение статуса.** В `test/tools.ts` (блок `tools4`) — после правки шага 1 вывод `pipeline_status` обязан остаться прежним: уже существующие ассерты Task 3 на `⚠ после завершения активен: w1/repro-x · bash` должны пройти без изменений. Это страховка рефакторинга, новый ассерт не нужен.
 
-- [ ] **Step 3: Реализовать датировку актёра.** В `agentRows` для tmux: возраст и `doing` брать из `lastToolFromSession(sessionDir, now)` (панель пишет свой session jsonl в `panelSessionDir` — шаг A), хвост экрана — запасной путь, когда лога нет; при `withTail` экран добавляется к `doing` через ` | `, а не заменяет лог. В `pipeline_status` и в хук `activityNote` актёр идёт **без** `capture-pane` (`withTail = false`): даты берём из лога, лишний tmux-вызов на завершение задачи не нужен.
-
-- [ ] **Step 4: Общий хелпер строк для нотки.** Вынести фильтр из `pipeline_status` (`index.ts:426`) в `noteRows(cwd, t, now)`: по уникальным именам из `t.agents` → `regAgent` → `agentRows(cwd, a, now, false)`, без строк `doing === "нет данных"`. `pipeline_status` зовёт его же. В `loopDeps` — `activityNote: (t) => staleDoneNote(t.stage, noteRows(cwd, t, Date.now()))`.
-
-- [ ] **Step 5: Хук в `state.ts` + тест.** В `LoopDeps` — `activityNote?: (task: TaskState) => string | null` с doc-строкой в стиле `paneTail`; локальная `const note = (t: TaskState) => deps.activityNote?.(t) ?? ""`, подмешанная к трём уведомлениям: PASS (`state.ts:630`), ESCALATION (`state.ts:453`), aborted (`state.ts:489`). Мягкие предупреждения (`333`, `412`) не трогаем — они и так про «агент работает». Тест в `test/e2e.ts` (по образцу сценария `T-pane`, строки 136–152): задача доходит до `PASS` с `activityNote: () => "⚠ после завершения активен: w/repro · bash (7 с назад)"`, далее
+- [ ] **Step 3: Написать падающий тест на хук** в `test/e2e.ts` (по образцу сценария `T-pane`, строки 136–152): задача доходит до `PASS`, `activityNote: () => "⚠ после завершения активен: w/repro · bash (7 с назад)"`; после `runTask`:
 
 ```ts
 assert.ok(n8.some((t) => t.includes("PASS") && t.includes("⚠ после завершения активен: w/repro · bash")),
   "PASS-уведомление несёт нотку о том, что агент ещё работает");
 ```
 
-  и второй сценарий: `activityNote` возвращает `null` → в `PASS`-строке нет `⚠`.
+Второй сценарий: `activityNote` возвращает `null` → в `PASS`-строке нет `⚠`.
 
-- [ ] **Step 6: Документация.** README: в разделе про `pipeline_status` — что показывает (`кто что исполняет`, подагенты, `⚠ после завершения активен`), что возраст актёра и подагента берётся из логов/снапшотов на диске, и что видны только подагенты, поднятые расширением subagents (голый `tmux split-window` worker'а — нет). roadmap: пункт прозрачности закрыть, оставив там «кто conductor» и `pipeline_spawn`.
+- [ ] **Step 4: Убедиться, что тест падает** (`npm test`, в уведомлении нет `⚠`).
+
+- [ ] **Step 5: Реализовать хук.** В `LoopDeps` — `activityNote?: (task: TaskState) => string | null` с doc-строкой в стиле `paneTail` (и словами о том, что tmux-актёр в неё не попадает — возраст неоткуда). Локальная `const note = (t: TaskState) => { try { return deps.activityNote?.(t) ?? "" } catch { return "" } }` — исключение из хука не имеет права валить этап; подмешать к трём уведомлениям: PASS (`state.ts:630`), ESCALATION (`state.ts:453`), aborted (`state.ts:489`). Мягкие предупреждения (`333`, `412`) не трогаем — они и так про «агент работает». В `loopDeps` (`index.ts`): `activityNote: (t) => staleDoneNote(t.stage, noteRows(cwd, t, Date.now()))` — без tmux-вызовов.
+
+- [ ] **Step 6: Документация.** README: в разделе про `pipeline_status` — что показывает (`кто что исполняет`, подагенты, `⚠ после завершения активен`), что источник — снапшоты расширения subagents и логи rpc-агентов, поэтому видны только подагенты, поднятые расширением (голый `tmux split-window` worker'а — нет), и что про основной tmux-worker нотка молчит: его занятость видна в `pipeline_status` по строке панели. roadmap: пункт прозрачности закрыть, оставив «кто conductor» и `pipeline_spawn`.
 
 - [ ] **Step 7: `npm test` → PASS**, коммит `feat: уведомление о завершении несёт нотку о живой активности`.
