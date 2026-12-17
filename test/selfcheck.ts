@@ -3,13 +3,13 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, requestEscalation, readEscalation, type Agent, type Issue, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, requestEscalation, readEscalation, type Agent, type Issue, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
-import { paneLooksAlive, debouncedAlive, SHELL_CMDS } from "../tmux.ts";
+import { paneLooksAlive, debouncedAlive, piPanelCmd, SHELL_CMDS } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -422,6 +422,15 @@ live.set("%b", false);
 assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёртв, %a не помеха");
 assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
 }
+
+// команда запуска панели: --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+assert.equal(
+	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
+	"pi --session-dir /tmp/sess --yolo 'Бутстрап важно'",
+	"панель: флаги до промпта, вложенные кавычки вырезаны",
+);
+assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
+assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.

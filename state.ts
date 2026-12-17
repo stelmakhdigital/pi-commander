@@ -73,6 +73,10 @@ export interface TaskState {
 
 export const PIPELINE_DIR = (cwd: string) => path.join(cwd, ".pi", "pipeline");
 
+/** Каталог сессий панели, поднятой conductor'ом (kind=tmux-auto/split): сосед
+ *  rpcSessionDir — watchdog читает логи tool-вызовов и у tmux-агентов. */
+export const panelSessionDir = (cwd: string, name: string) => path.join(PIPELINE_DIR(cwd), "agents", name, "sessions");
+
 /** Человекочитаемое описание транспорта агента. */
 export const surfaceStr = (a: Agent) => (a.surface.kind === "tmux" ? `tmux ${a.surface.target}` : `rpc${a.surface.model ? ` ${a.surface.model}` : ""}`);
 

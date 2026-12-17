@@ -61,6 +61,13 @@ export function debouncedAlive(snapshot: (target: string) => boolean): (target: 
 	};
 }
 
+/** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
+ *  вырезаны (одинарные ломают кавычение строки в tmux). */
+export function piPanelCmd(o: { sessionDir?: string; yolo?: boolean; boot: string }): string {
+	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", o.sessionDir] : []), ...(o.yolo ? ["--yolo"] : [])];
+	return flags.join(" ") + " '" + o.boot.replace(/'/g, "") + "'";
+}
+
 /** Новая detached-панель в окне conductor'а, запускающая command (например `pi '<bootstrap>'`).
  *  Возвращает pane id. Равномерная пересборка: иначе каждый split берёт половину предыдущей панели. */
 export function createPane(sourcePane: string, command?: string): string {

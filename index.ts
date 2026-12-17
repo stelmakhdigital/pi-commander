@@ -19,6 +19,7 @@ import {
 	findActiveTasks,
 	isClaiming,
 	isActive,
+	panelSessionDir,
 	readState,
 	requestEscalation,
 	saveState,
@@ -29,7 +30,7 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, debouncedAlive, createWindow, createPane, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -188,7 +189,11 @@ export default function commander(pi: ExtensionAPI) {
 				return s ? Date.now() - Date.parse(s) : null;
 			},
 			sessionDir: (t, a) => {
-				if (a.surface.kind !== "rpc") return null;
+				if (a.surface.kind === "tmux") {
+					// панель, поднятая conductor'ом (--session-dir), — каталог есть; чужая панель (kind=tmux) — null
+					const d = panelSessionDir(cwd, a.name);
+					return fs.existsSync(d) ? d : null;
+				}
 				if (a.name.includes("/")) return path.join(t.dir, "sessions", a.name.split("/").pop()!); // slice-агент
 				return rpcSessionDir(cwd, a.name);
 			},
@@ -402,7 +407,7 @@ export default function commander(pi: ExtensionAPI) {
 			const boot = `[pipeline] Ты агент ${p.name} в pipeline, роль: ${role}. Прочитай ${proto} (раздел «${role}» + общие правила + §Q&A) и ответь одним словом «готов». Задачи будут приходить как [pipeline T-... R-n → ${role}].`;
 			if (kind === "tmux") {
 				if (!p.pane) return text("Для kind=tmux нужен pane (например %12).");
-				if (!tmuxAlive(p.pane)) return text(`Панель ${p.pane} не найдена (tmux list-panes: проверь номер).`);
+				if (!tmuxAlive(p.pane)) return text(`Панель ${p.pane} не найдена или pi в ней не запущен (tmux list-panes: проверь номер).`); // после пробки живости: оболочка в панели — тоже сюда
 				// перезапись rpc-регистрации tmux-панелью: процесс-сирота держит занятость невидимо
 				dropRpc(p.name);
 				surface = { kind: "tmux", target: p.pane };
@@ -411,7 +416,10 @@ export default function commander(pi: ExtensionAPI) {
 				if (!source) return text("tmux-auto/split: pi не запущен внутри tmux (нет $TMUX_PANE). Возьми kind=tmux (свою панель) или kind=rpc.");
 				dropRpc(p.name);
 				try {
-					const cmd = `pi ${p.yolo ? "--yolo " : ""}'${boot}'`;
+					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
+					const sessionDir = panelSessionDir(cwd, p.name);
+					fs.mkdirSync(sessionDir, { recursive: true });
+					const cmd = piPanelCmd({ sessionDir, yolo: p.yolo, boot });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
 				} catch (e) {

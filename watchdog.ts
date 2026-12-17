@@ -396,7 +396,7 @@ export class Watchdog {
 		}
 	}
 
-	/** Найти актёра с read-loop по его сессии (rpc; tmux — sessionDir null). */
+	/** Найти актёра с read-loop по его сессии (rpc и панели conductor'а; чужая панель — sessionDir null). */
 	private detectLoop(t: TaskState, h: WatchdogHooks): { actor: Agent; detail: string } | null {
 		for (const a of h.actors(t)) {
 			const dir = h.sessionDir(t, a);
