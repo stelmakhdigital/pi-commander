@@ -289,7 +289,7 @@ Expected: FAIL — `formatPaneTail` не определена / в тексте 
 
 `tmux.ts`: `capturePane(pane, lines = 30)` — `tmux("capture-pane", "-p", "-S", "-" + lines, "-t", pane)`, обёрнуто в `try/catch → ""`.
 
-`watchdog.ts`: `export const formatPaneTail = (t: string): string => t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");` В `escalate()` для tmux-актёров из `h.actors(t)` взять `h.paneTail?.(a)`, склеить непустые `formatPaneTail` в суффикс ` Экран <name>: <хвост>.` (через ` `) и добавить его в текст `h.notify`. `WatchdogHooks` получает `paneTail?: (a: Agent) => string | null`.
+`watchdog.ts`: `export const formatPaneTail = (t: string): string => t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");` В `escalate()` попросить `h.paneTail?.(a)` у каждого актёра из `h.actors(t)`, склеить непустые `formatPaneTail` в суффикс ` Экран <name>: <хвост>.` (через ` `) и добавить его в текст `h.notify`. Фильтра по типу транспорта в watchdog нет — решать, у кого есть экран, должно в вызывающем коде. `WatchdogHooks` получает `paneTail?: (a: Agent) => string | null`.
 
 `index.ts`: в хуках `wd.tick` — `paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null)`.
 
