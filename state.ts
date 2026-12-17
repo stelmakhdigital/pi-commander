@@ -84,7 +84,7 @@ export const STATE_FILE = "state.json";
 /** Файл-маркер abort: pipeline_abort пишет его, крутящийся runTask видит (in-memory stage не обновляется). */
 export const ABORT_FILE = ".abort";
 /** Файл-маркер эскалации watchdog'ом: причина в контенте, крутящийся runTask видит по нему. */
-const ESCALATE_FILE = ".escalate";
+export const ESCALATE_FILE = ".escalate";
 
 export function requestEscalation(task: TaskState, reason: string): void {
 	fs.mkdirSync(task.dir, { recursive: true });

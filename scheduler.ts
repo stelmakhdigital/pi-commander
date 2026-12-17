@@ -115,6 +115,16 @@ export function tickQueue(d: SchedulerDeps): void {
 	try {
 		// один обход каталога на тик (раньше — по одному на каждую queued-задачу)
 		const all = taskHistory(d.cwd);
+		// уборка id в терминальном состоянии (и удалённых задач): без неё возврат
+		// в очередь (pipeline_retry) бессилен — очередь пропускает id, всё ещё
+		// числящийся запущенным. Обход по уже прочитанному all, нового скана нет.
+		if (d.launched.size) {
+			const byId = new Map(all.map((t) => [t.id, t]));
+			for (const id of [...d.launched]) {
+				const t = byId.get(id);
+				if (!t || t.stage === "done" || t.stage === "escalated" || t.stage === "aborted") d.launched.delete(id);
+			}
+		}
 		for (const t of all.filter((x) => x.stage === "queued")) {
 			if (d.launched.has(t.id)) continue;
 			const { agents, problems } = resolveAgents(d.pool, d.cwd, t.agents);

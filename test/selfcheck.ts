@@ -493,6 +493,9 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 		await new Promise((r) => setTimeout(r, 100));
 	}
 	assert.equal(stage, "done", "scheduler: очередь запустила живую задачу, цикл дошёл до pass");
+	const doneLaunched = new Set(["T-s1"]);
+	tickQueue(schedDeps(mkPool(), doneLaunched));
+	assert.ok(!doneLaunched.has("T-s1"), "scheduler: id завершённой задачи убран из launched");
 	// judge мёртв → эскалация без запуска
 	mkTask("T-s2", { worker: "sw", planner: "sp", judge: "sj" });
 	tickQueue(schedDeps(mkPool(["sj"]), new Set()));

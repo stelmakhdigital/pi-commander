@@ -13,6 +13,7 @@ import { RpcAgent } from "./rpc.ts";
 import { head, isClean, isRepo } from "./git.ts";
 import {
 	ABORT_FILE,
+	ESCALATE_FILE,
 	PIPELINE_DIR,
 	ROLES,
 	atomicWrite,
@@ -572,6 +573,33 @@ export default function commander(pi: ExtensionAPI) {
 		},
 		renderCall(args, theme) {
 			return new Text(theme.fg("toolTitle", theme.bold("pipeline_abort ")) + theme.fg("muted", args.id ?? "все активные"));
+		},
+	});
+
+	pi.registerTool({
+		name: "pipeline_retry",
+		label: "pipeline_retry",
+		description: "Вернуть остановленную или эскалированную задачу в очередь с её же раунда (раунд и артефакты сохранены, бриф раунда будет отправлен заново).",
+		parameters: Type.Object({
+			id: Type.String({ description: "id задачи (pipeline_status)" }),
+		}),
+		async execute(_id, p, _signal, _u, ctx) {
+			const cwd = rootOf(ctx.cwd);
+			const t = readState(cwd, p.id);
+			if (!t) return text(`Задача ${p.id} не найдена (pipeline_status).`);
+			if (t.stage !== "escalated" && t.stage !== "aborted")
+				return text(`Задача ${p.id} не эскалирована (stage=${t.stage}) — продолжить можно только остановленную или эскалированную.`);
+			fs.rmSync(path.join(t.dir, ESCALATE_FILE), { force: true });
+			fs.rmSync(path.join(t.dir, ABORT_FILE), { force: true });
+			// prune в tickQueue подстрахует на следующем тике, здесь — чтобы не ждать
+			launched.delete(p.id);
+			t.stage = "queued";
+			t.stage_started_at = new Date().toISOString();
+			saveState(t);
+			return text(`${t.id} снова в очереди (round ${t.round}; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`);
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("pipeline_retry ")) + theme.fg("muted", args.id ?? "?"));
 		},
 	});
 }

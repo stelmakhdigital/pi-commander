@@ -60,4 +60,13 @@ assert.ok((await out("pipeline_abort", { id: "T-nope" })).includes("не най�
 assert.ok((await out("pipeline_status", {})).includes("Активных нет"), "status: после abort активных нет");
 assert.ok(!(await out("pipeline_status", {})).includes("ждёт: w1"), "status: остановленная задача больше не держит агентов");
 
+// retry: эскалированную/остановленную задачу можно вернуть в очередь с её раунда
+mk("T-esc", "escalated");
+fs.writeFileSync(path.join(cwd, ".pi", "pipeline", "T-esc", ".escalate"), "причина");
+assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("в очереди"), "retry: эскалированная задача вернулась в очередь");
+assert.equal(readState(cwd, "T-esc")?.stage, "queued", "retry: stage=queued");
+assert.ok(!fs.existsSync(path.join(cwd, ".pi", "pipeline", "T-esc", ".escalate")), "retry: .escalate снят");
+assert.ok((await out("pipeline_retry", { id: "T-d" })).includes("не эскалирована"), "retry: завершённую задачу не перезапускает");
+assert.ok((await out("pipeline_retry", { id: "T-nope" })).includes("не найдена"), "retry: неизвестный id");
+
 console.log("tools: OK");
