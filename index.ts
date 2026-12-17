@@ -238,6 +238,24 @@ export default function commander(pi: ExtensionAPI) {
 		}
 	};
 
+	/** Пробка шапки pipeline_agents: счётчик подряд идущих мёртвых проб по target (та же
+	 *  дисциплина, что у debouncedAlive, но на уже снятом снимке — второго list-panes нет).
+	 *  Одиночное «мёртв» (оболочка-враппер на старте панели, tmux на секунду не ответил) —
+	 *  ещё не смерть: «✗ МЁРТВ» только со второй подряд пробы, иначе модель в первую
+	 *  секунду после pipeline_register дёрнет pipeline_remove dead=true на живой панели.
+	 *  Живая проба сбрасывает счётчик. Без пробки остаются сырые выборки:
+	 *  pipeline_register и pipeline_remove dead=true (см. README, «Мёртвый агент»). */
+	const agentsDeadStreak = new Map<string, number>();
+	const probedSnap = (target: string, snap: { dead: boolean; cmd: string }): boolean => {
+		if (paneLooksAlive(snap.dead, snap.cmd)) {
+			agentsDeadStreak.delete(target);
+			return true;
+		}
+		const streak = (agentsDeadStreak.get(target) ?? 0) + 1;
+		agentsDeadStreak.set(target, streak);
+		return streak < 2;
+	};
+
 	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
 	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
 	 *  по запросу человека) снимает экран tmux-панели (capture-pane); withTail=false —
@@ -591,11 +609,12 @@ export default function commander(pi: ExtensionAPI) {
 			const busy = busyFrom(all);
 			const lines = reg.agents.flatMap((a) => {
 				// одно снятие list-panes на актёра: снимок питает и шапку, и строку активности
-				// (раньше agentRows(..., false) звала paneState вторым разом). В шапке — сырой
-				// снимок без пробки debouncedAlive, как в pipeline_register: на вопрос человека
-				// верен немедленный ответ, а не «первое мёртв ещё жив»
-				const snap = a.surface.kind === "tmux" ? tmuxSnap(a.surface.target) : null;
-				const ok = snap ? paneLooksAlive(snap.dead, snap.cmd) : alive(a);
+				// (раньше agentRows(..., false) звала paneState вторым разом). Шапка — через
+				// пробку probedSnap на этом же снимке (без второго вызова tmux): «✗ МЁРТВ»
+				// только после двух подряд мёртвых проб, как обещано в README
+				const target = a.surface.kind === "tmux" ? a.surface.target : "";
+				const snap = target ? tmuxSnap(target) : null;
+				const ok = snap ? probedSnap(target, snap) : alive(a);
 				const b = busy.get(a.name);
 				return [
 					`${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`,

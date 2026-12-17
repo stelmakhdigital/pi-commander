@@ -43,6 +43,7 @@ assert.ok(status.includes("T-a: stage=worker") && status.includes("мин в э�
 assert.ok(status.includes("round 1: revise (1 issues)"), "status: история вердиктов");
 assert.ok(status.includes("T-q") && status.includes("ждёт: w1: T-a"), "status: очередь видит, какого агента ждёт");
 
+await out("pipeline_agents", {}); // первая «мёртвая» проба — её держит пробка шапки (ниже отдельный тест на неё)
 const reg = await out("pipeline_agents", {});
 assert.ok(reg.includes("w1 — worker, tmux %nope") && reg.includes("МЁРТВ"), "agents: реестр с живостью");
 assert.ok(reg.includes("занят: T-a"), "agents: занятость в задаче");
@@ -165,6 +166,36 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	const r2 = await out4("pipeline_register", { name: "w-manual", role: "worker", kind: "tmux" });
 	assert.match(r2, /Для kind=tmux нужен pane/, "kind=tmux без pane — как раньше");
 	if (savedTmuxPane !== undefined) process.env.TMUX_PANE = savedTmuxPane;
+}
+
+// Пробка шапки pipeline_agents: панель открыта, но pi на ней ещё не поднялся
+// (cmd=zsh) — первая проба не вправе давать «МЁРТВ», иначе модель, прочитавшая это
+// в первую секунду после pipeline_register, дёрнет pipeline_remove dead=true и сотрёт
+// запись живой панели. Фейковый tmux на PATH отвечает стабильно («панель жива, в ней
+// оболочка») — разницу между вызовами делает счётчик подряд идущих мёртвых проб,
+// второго снятие панели (list-panes) по-прежнему нет.
+{
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "commander-faketmux-"));
+	const fake = path.join(bin, "tmux");
+	fs.writeFileSync(fake, '#!/bin/sh\necho "0 zsh"\n');
+	fs.chmodSync(fake, 0o755);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	try {
+		const tools5 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+		commander({ registerTool: (t: { name: string }) => tools5.set(t.name, t as never), on: () => {} } as never);
+		const cwd5 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-plug-"));
+		const out5 = async (name: string, p: object) => (await tools5.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd5 })).content[0].text;
+		saveRegistry(cwd5, { agents: [{ name: "s5", role: "worker", surface: { kind: "tmux", target: "%s5" } }] });
+		const first = await out5("pipeline_agents", {});
+		assert.ok(first.includes("s5 — worker, tmux %s5 ✓") && !first.includes("МЁРТВ"),
+			"пробка шапки: первая проба с оболочкой — не «МЁРТВ» (одиночное показание ещё жив)");
+		const second = await out5("pipeline_agents", {});
+		assert.ok(second.includes("s5 — worker, tmux %s5 ✗ МЁРТВ"),
+			"пробка шапки: вторая подряд проба с оболочкой — «МЁРТВ»");
+	} finally {
+		process.env.PATH = savedPath;
+	}
 }
 
 console.log("tools: OK");
