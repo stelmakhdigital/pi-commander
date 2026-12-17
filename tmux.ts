@@ -68,6 +68,16 @@ export function piPanelCmd(o: { sessionDir?: string; yolo?: boolean; boot: strin
 	return flags.join(" ") + " '" + o.boot.replace(/'/g, "") + "'";
 }
 
+/** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.
+ *  Любая ошибка tmux (панели уже нет, capture-pane упал) — "": эскалация должна уйти и без экрана. */
+export function capturePane(pane: string, lines = 30): string {
+	try {
+		return tmux("capture-pane", "-p", "-S", "-" + lines, "-t", pane);
+	} catch {
+		return "";
+	}
+}
+
 /** Новая detached-панель в окне conductor'а, запускающая command (например `pi '<bootstrap>'`).
  *  Возвращает pane id. Равномерная пересборка: иначе каждый split берёт половину предыдущей панели. */
 export function createPane(sourcePane: string, command?: string): string {

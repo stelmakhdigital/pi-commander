@@ -31,7 +31,7 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -204,6 +204,9 @@ export default function commander(pi: ExtensionAPI) {
 			},
 			actors: (t) => wdActors(cwd, t),
 			plannerOf: (t) => regAgent(cwd, t.agents?.planner) ?? null,
+			// чей экран есть — решает вызывающий код (watchdog про транспорты не знает);
+			// capturePane не бросает: панель не снялась — эскалация уходит без хвоста
+			paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
 	}, WD.tickMs);
 	wdTimer.unref();

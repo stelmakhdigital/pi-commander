@@ -73,6 +73,10 @@ export function wdConfig(): typeof WD {
 	return wdCache;
 }
 
+/** Хвост экрана агента в одну строку: пустые строки выкинуты, последние 8, через " | ". */
+export const formatPaneTail = (t: string): string =>
+	t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");
+
 export interface WatchdogHooks {
 	alive: (a: Agent) => boolean;
 	sendTo: (a: Agent, line: string) => void;
@@ -85,6 +89,9 @@ export interface WatchdogHooks {
 	actors: (t: TaskState) => Agent[];
 	/** Planner задачи (для nudge во время mid-round Q&A). */
 	plannerOf: (t: TaskState) => Agent | null;
+	/** Хвост экрана актёра (capture-pane); "" / null — экрана нет или он не снялся.
+	 *  Watchdog не знает о транспортах: решать, у кого есть экран, — вызывающему коду. */
+	paneTail?: (a: Agent) => string | null;
 }
 
 interface Markers {
@@ -428,8 +435,15 @@ export class Watchdog {
 		fresh.stage = "escalated";
 		fresh.notes = `watchdog: ${reason}`;
 		saveState(fresh);
+		// хвост экрана актёров — чтобы видеть, чем именно закончился агент, не заглядывая в панель;
+		// пустые (панель не снялась / экрана нет) пропускаем, фильтра по транспорту нет — он в хуке
+		let tail = "";
+		for (const a of h.actors(t)) {
+			const f = formatPaneTail(h.paneTail?.(a) ?? "");
+			if (f) tail += ` Экран ${a.name}: ${f}.`;
+		}
 		h.notify(
-			`[commander] ${fresh.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.`,
+			`[commander] ${fresh.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.` + tail,
 		);
 	}
 

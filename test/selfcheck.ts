@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
-import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
+import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor, formatPaneTail } from "../watchdog.ts";
 import { LineBuffer, responseError } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
@@ -203,6 +203,9 @@ assert.equal(wdPrio.C.settledMs, 555, "конструктор-override: без o
 for (const k of ["PI_CMDER_TICK_MS", "PI_CMDER_MAX_NUDGES", "PI_CMDER_SETTLED_MS", "PI_CMDER_NU_IDLE_MS", "PI_CMDER_NU_INTERVAL_MS", "PI_CMDER_RECENT_WINDOW", "PI_CMDER_HARD_IDLE_MS"])
 	delete process.env[k];
 
+assert.equal(formatPaneTail("a\n\n  \nb"), "a | b", "watchdog: хвост экрана схлопнут в одну строку");
+assert.equal(formatPaneTail(""), "", "watchdog: пустой экран — пустая строка");
+
 // watchdog: без прогресса → nudge → авто-эскалация; есть прогресс → тишина
 const wdcwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wd-"));
 const wdir = path.join(wdcwd, ".pi", "pipeline", "T-wd");
@@ -216,7 +219,8 @@ const wd = new Watchdog({ nuIdleMs: 0, nuIntervalMs: 0, hardIdleMs: 400, stageHa
 const wactor: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
 const sent: string[] = [];
 const noted: string[] = [];
-const whooks = { alive: () => true, sendTo: (_a: Agent, l: string) => sent.push(l), notify: (t: string) => noted.push(t), settledAgo: () => null as number | null, sessionDir: () => null, actors: () => [wactor], plannerOf: () => null };
+// хвост даёт rpc-актёр: watchdog не должен фильтровать по типу транспорта (решает хук)
+const whooks = { alive: () => true, sendTo: (_a: Agent, l: string) => sent.push(l), notify: (t: string) => noted.push(t), settledAgo: () => null as number | null, sessionDir: () => null, actors: () => [wactor], plannerOf: () => null, paneTail: (a: Agent) => (a.surface.kind === "rpc" ? "pi закончился\nbudaev@host ~ %" : null) };
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 await wd.tick(wdcwd, whooks); // инициализация наблюдения
 await sleepMs(5);
@@ -231,6 +235,7 @@ await wd.tick(wdcwd, whooks); // → авто-эскалация, без нов�
 assert.equal(sent.length, 2, "watchdog: после эскалации nudge'ов нет");
 assert.equal(noted.length, 1, "watchdog: эскалация уведомлена");
 assert.ok(noted[0].includes("WATCHDOG") && noted[0].includes("T-wd"), "watchdog: текст эскалации");
+assert.ok(noted[0].includes("budaev@host"), "watchdog: в эскалации есть хвост экрана tmux-актёра");
 assert.equal(readState(wdcwd, "T-wd")?.stage, "escalated", "watchdog: stage=escalated на диске");
 assert.ok(readEscalation(wtask), "watchdog: .escalate-файл с причиной");
 await wd.tick(wdcwd, whooks); // после эскалации — тишина
