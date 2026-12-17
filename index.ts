@@ -31,7 +31,8 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
+import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -223,6 +224,50 @@ export default function commander(pi: ExtensionAPI) {
 	}, WD.tickMs);
 	wdTimer.unref();
 
+	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
+	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
+	 *  по запросу человека) снимает экран tmux-панели; withTail=false — ни одного вызова
+	 *  tmux, живность по paneState. Мёртвый/спящий актёр не бросает: нет экрана/логов —
+	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
+	 *  Пригодится Task 5 (activityNote в уведомлениях о завершении) — сейчас зовётся из обеих печатей. */
+	const agentRows = (cwd: string, a: Agent, now: number, withTail = true): ActorRow[] => {
+		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
+		let doing: string;
+		let ageSec = 0;
+		if (a.surface.kind === "tmux") {
+			if (withTail) {
+				// первая непустая строка хвоста экрана; упавший capturePane даёт "" — та же строка, что и пустая панель
+				doing = formatPaneTail(capturePane(a.surface.target)).split(" | ")[0] || "экран не снялся";
+			} else {
+				doing = "мёртв"; // нет tmux / нет панели — list-panes бросает
+				try {
+					const s = paneState(a.surface.target);
+					if (!s.dead) doing = paneLooksAlive(false, s.cmd) ? "жив" : "оболочка";
+				} catch {}
+			}
+		} else {
+			const tool = lastToolFromSession(sessionDir, now); // спящий rpc / нет логов — null
+			doing = tool?.doing ?? "нет данных";
+			ageSec = tool?.ageSec ?? 0;
+		}
+		// кто подагента — «w1/repro»: в снапшоте только slug-id, префикс актёра навешиваем здесь
+		return [
+			{ who: a.name, doing, ageSec, stale: false, kind: "subagent" }, // kind один на всех — тип модуля
+			...subagentRows(sessionDir, now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })),
+		];
+	};
+
+	/** Единый формат строки активности: модуль отдаёт голое `doing` без декора,
+	 *  возраст и «снапшот молчит» — ответственность вывода. */
+	const activityLine = (r: ActorRow): string =>
+		`${r.who} · ${r.doing}${r.ageSec > 0 ? ` · ${r.ageSec} с назад` : ""}${r.stale ? " · снапшот молчит" : ""}`;
+
+	/** Блок под строкой агента/этапа: сам актёр — двумя пробелами, подагенты — шестью и «⌄ ». */
+	const activityBlock = (rows: ActorRow[]): string[] => [
+		`  ${activityLine(rows[0])}`,
+		...rows.slice(1).map((r) => `      ⌄ ${activityLine(r)}`),
+	];
+
 	/** По докам pi (extensions.md) ресурсы сессии обязаны закрываться в
 	 *  session_shutdown: после /new, /resume, /reload создаётся новый инстанс,
 	 *  а старые таймеры и rpc-дети дали бы два conductor'а на одну задачу. */
@@ -368,6 +413,22 @@ export default function commander(pi: ExtensionAPI) {
 				const startedAt = active && t.stage_started_at ? Date.parse(t.stage_started_at) : NaN;
 				const age = Number.isFinite(startedAt) ? ` (${Math.max(0, Math.round((Date.now() - startedAt) / 60000))} мин в этапе)` : "";
 				const lines = [`${t.id}: stage=${t.stage} round=${t.round}/${t.max_rounds}${age}${t.agents ? ` [${Object.values(t.agents).join(", ")}]` : ""}`];
+				// «кто чем занят прямо сейчас»: актёры задачи и их подагенты; экран tmux
+				// снимается только здесь — этот инструмент дёргает человек, а не тики
+				const noteRows: ActorRow[] = [];
+				for (const name of [...new Set(Object.values(t.agents ?? {}))]) {
+					const a = regAgent(cwd, name);
+					if (!a) continue;
+					const rows = agentRows(cwd, a, Date.now());
+					lines.push(...activityBlock(rows));
+					// в нотку «после завершения активен» — только строки с отметкой времени:
+					// снапшоты подагентов и rpc-лог (ageSec от mtime); текст на экране tmux
+					// не датирован, «активен» по нему не скажешь
+					if (a.surface.kind === "rpc" && rows[0].doing !== "нет данных") noteRows.push(rows[0]);
+					noteRows.push(...rows.slice(1));
+				}
+				const actNote = staleDoneNote(t.stage, noteRows);
+				if (actNote) lines.push(actNote);
 				if (t.notes) lines.push(`notes: ${t.notes}`);
 				for (const h of t.history) lines.push(`round ${h.round}: ${h.verdict}${h.issues.length ? ` (${h.issues.length} issues)` : ""}${h.notes ? ` — ${h.notes}` : ""}`);
 				for (const e of fs.existsSync(t.dir) ? fs.readdirSync(t.dir, { withFileTypes: true }) : []) {
@@ -481,10 +542,14 @@ export default function commander(pi: ExtensionAPI) {
 			if (!reg.agents.length) return text("Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]");
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
-			const lines = reg.agents.map((a) => {
+			const lines = reg.agents.flatMap((a) => {
 				const ok = alive(a);
 				const b = busy.get(a.name);
-				return `${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`;
+				return [
+					`${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`,
+					// подагенты видны вне привязки к задаче; экран не снимаем — инструмент дёргают часто
+					...activityBlock(agentRows(cwd, a, Date.now(), false)),
+				];
 			});
 			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");

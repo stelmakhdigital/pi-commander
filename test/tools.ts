@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { saveRegistry, loadRegistry } from "../registry.ts";
-import { readState, type TaskState } from "../state.ts";
+import { panelSessionDir, readState, type TaskState } from "../state.ts";
 
 const { default: commander } = await import("../index.ts");
 const tools = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
@@ -113,6 +113,47 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	assert.ok(r3.includes("удалён: d3"), "remove dead=true: мёртвая панель удалена");
 	assert.ok(r3.includes("не тронуты") && r3.includes("r3"), "remove dead=true: спящий rpc назван нетронутым");
 	assert.ok(loadRegistry(cwd3).agents.some((a) => a.name === "r3"), "remove dead=true: запись спящего rpc цела");
+}
+
+// Живой обзор агентов и подагентов (строки активности в pipeline_status/pipeline_agents).
+// Свой реестр и cwd: общий трогать нельзя — ассерты dormantRpc и «занят» считают его.
+{
+	const tools4 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commander({ registerTool: (t: { name: string }) => tools4.set(t.name, t as never), on: () => {} } as never);
+	const cwd4 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-activity-"));
+	const out4 = async (name: string, p: object) => (await tools4.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd4 })).content[0].text;
+	saveRegistry(cwd4, { agents: [{ name: "w1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
+	// задача на терминальном этапе done с одним актёром w1 — на нём же проверяется нотка
+	{
+		const dir = path.join(cwd4, ".pi", "pipeline", "T-done");
+		fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+		const at = new Date(Date.now() - 120_000).toISOString();
+		const t: TaskState = {
+			id: "T-done", dir, base_head: null, cwd: cwd4, round: 1, stage: "done", max_rounds: 3,
+			history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at,
+		};
+		fs.writeFileSync(path.join(dir, "spec.md"), "# s\n## Критерии приёмки\n- x\n");
+		fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(t));
+	}
+	// снапшот подагента w1 (их пишет расширение subagents) в каталог сессий панели
+	const snap4 = (name: string, body: object, ageMs: number) => {
+		const p = path.join(panelSessionDir(cwd4, "w1"), "artifacts", "p1", `${name}.activity.json`);
+		fs.mkdirSync(path.dirname(p), { recursive: true });
+		fs.writeFileSync(p, JSON.stringify({ v: 1, childId: name, ts: Date.now() - ageMs, ...body }));
+		return p;
+	};
+	snap4("repro-x", { toolActive: true, toolName: "bash", agentActive: true }, 3000);
+
+	const s = await out4("pipeline_status", { id: "T-done" });
+	assert.match(s, /w1\/repro-x · bash/, "статус: подагент актёра виден");
+	assert.match(s, /⚠ после завершения активен: w1\/repro-x · bash/, "статус: done + свежий подагент заметен");
+	const ag = await out4("pipeline_agents", {});
+	assert.match(ag, /w1\/repro-x · bash/, "agents: подагент виден вне привязки к задаче");
+	assert.ok(!ag.includes("Экран"), "agents: экран tmux-актёра не снимается (инструмент дёргают часто)");
+	assert.match(ag, /w1 · мёртв/, "agents: у tmux-актёра doing из paneState, без capture-pane");
+	snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
+	const ag2 = await out4("pipeline_agents", {});
+	assert.match(ag2, /w1\/quiet-y · думает · 70 с назад · снапшот молчит/, "просроченный снапшот помечен словами спека");
 }
 
 console.log("tools: OK");
