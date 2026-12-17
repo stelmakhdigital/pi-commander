@@ -279,6 +279,24 @@ assert.ok(n10.some((t) => t.includes("ESCALATION")), "T-note-throw: исключ
 assert.ok(!n10.some((t) => t.includes("⚠") || t.includes("хук упал")), "T-note-throw: упавшая нотка не протекла в уведомление");
 console.log("e2e throwing note: OK");
 
+// позитивная эскалационная нотка: актёр умер, но под ним кто-то доламывает — ESCALATION
+// обязан нести «⚠ после завершения активен» (ветка escalate() с непустой ноткой более нигде не утверждена)
+const dir10p = path.join(cwd, "T-esc-note");
+fs.mkdirSync(path.join(dir10p, "round-1"), { recursive: true });
+const t10p: TaskState = { id: "T-esc-note", dir: dir10p, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n10p: string[] = [];
+await runTask(t10p, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	sendTo: () => {},
+	alive: () => false, // актёр мёртв — немедленная эскалация; подагент при этом жив
+	notify: (t) => n10p.push(t),
+	activityNote: () => "⚠ после завершения активен: w/repro · bash (5 с назад)",
+});
+assert.equal(t10p.stage, "escalated", `T-esc-note stage=${t10p.stage}`);
+assert.ok(n10p.some((t) => t.includes("ESCALATION") && t.includes("⚠ после завершения активен: w/repro · bash")),
+	"ESCALATION-уведомление несёт нотку: актёр сдох, а подагент доламывает");
+console.log("e2e escalation note: OK");
+
 // abort: in-memory stage у runTask устарел (aborted пишет tool в свою копию) —
 // нотка должна смотреть на «aborted», иначе «остановлено, а агент доламывает» останется без предупреждения
 const dir11 = path.join(cwd, "T-abort-note");

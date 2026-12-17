@@ -689,6 +689,19 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 			await new Promise((r) => setTimeout(r, 100));
 		}
 	}
+
+	// шов AgentPool.activityNote: scheduler → runTask обязан донести хук до уведомления
+	// (rpc-ветка noteRows в index.ts через этот путь неисполнима в тестах без tmux —
+	// здесь его закрепляет фейковый пул). Агенты x*-волны уже свободны (T-q* терминальны).
+	{
+		mkTask("T-s5", { worker: "xw", planner: "xp", judge: "xj" });
+		const s5notes: string[] = [];
+		const s5pool: import("../scheduler.ts").AgentPool = { ...mkPool([], /T-s5/), activityNote: () => "⚠ после завершения активен: xw/r1 · bash (1 с назад)" };
+		tickQueue({ cwd: scwd, pool: s5pool, launched: new Set<string>(), notify: (m: string) => { s5notes.push(m); }, escalate: () => {} });
+		for (let k = 0; k < 100 && readState(scwd, "T-s5")?.stage !== "done"; k++) await new Promise((r) => setTimeout(r, 100));
+		assert.ok(s5notes.some((m) => m.includes("PASS") && m.includes("⚠ после завершения активен: xw/r1 · bash")),
+			"scheduler: activityNote из pool доходит до PASS-уведомления runTask");
+	}
 	fs.rmSync(scwd, { recursive: true });
 }
 
