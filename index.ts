@@ -120,6 +120,11 @@ export default function commander(pi: ExtensionAPI) {
 		notify(`[commander] ${t.id}: ESCALATION — ${reason}`);
 	};
 
+	/** Сырой снимок живости (без пробки debouncedAlive): одиночное «мёртв» — уже ответ.
+	 *  Для одномоментных пользовательских выборок (dead=true в pipeline_remove);
+	 *  наблюдению (runTask/очередь/watchdog) пробка нужна — оболочка-враппер на старте панели. */
+	const aliveRaw = (a: Agent): boolean => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
+
 	/**
 	 * Единый корень проекта. Задачи создают инструменты (от ctx.cwd), а таймеры
 	 * очереди/watchdog его не получают: раздвоение = тихий стоп (задачи в одном
@@ -499,7 +504,9 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
 			if (!reg.agents.length) return text("Реестр пуст — удалять некого.");
-			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !alive(a)) : [];
+			// мёртвых — сырым снимком (как pipeline_register): сразу после смерти панели
+			// пробка ещё отвечает «жив» и dead=true давало «Мёртвых агентов нет»
+			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !aliveRaw(a)) : [];
 			if (p.name && !targets.length) return text(`Агент «${p.name}» не найден в реестре (pipeline_agents).`);
 			if (!p.name && !targets.length) return text(p.dead ? "Мёртвых агентов нет — реестр чистый." : "Укажи name или dead=true.");
 			const all = taskHistory(cwd); // один обход каталога на вызов

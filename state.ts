@@ -547,7 +547,10 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 						const wt = path.join(task.dir, "worktrees", s.name);
 						const branch = sliceBranch(task.id, task.round, s.name);
 						try {
-							worktreeAdd(task.cwd, wt, branch, task.base_head!);
+							// worktree того же слайса того же раунда уже есть = повтор после эскалации:
+							// переиспользуем (пересоздание упало бы «already exists», а удаление выбросило
+							// бы незамержённую работу слайсов, которую человек мог хотеть посмотреть)
+							if (!fs.existsSync(wt)) worktreeAdd(task.cwd, wt, branch, task.base_head!);
 						} catch (e) {
 							return { s, ok: false, fail: `worktree add: ${(e as Error).message}`, wt: undefined, branch: undefined };
 						}

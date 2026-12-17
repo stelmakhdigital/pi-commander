@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { runTask, type Agent, type TaskState } from "../state.ts";
+import { sliceBranch } from "../git.ts";
 
 const repo = fs.mkdtempSync(path.join(os.tmpdir(), "commander-slices-"));
 const g = (...a: string[]) => execFileSync("git", a, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -74,4 +75,27 @@ assert.ok(fs.existsSync(path.join(repo, "sa.txt")) && fs.existsSync(path.join(re
 assert.ok(!fs.existsSync(path.join(dir, "worktrees", "sa")), "worktrees почищены");
 assert.ok(!g("branch", "--format=%(refname:short)").includes("pipeline/"), "slice-ветки удалены");
 assert.equal(killed.length, 2, "slice-агенты убиты");
+
+// Повтор fan-out после эскалации: worktrees и ветки слайсов намеренно остаются на
+// диске (незамержённую работу мог хотеть посмотреть человек) — второй заезд обязан
+// переиспользовать существующий worktree того же слайса того же раунда, а не упасть
+// на «worktree add: already exists» (git здесь настоящий — повторный add бросил бы).
+{
+	const dir2 = path.join(repo, ".pi", "pipeline", "T-retry");
+	fs.mkdirSync(path.join(dir2, "round-1"), { recursive: true });
+	const t2: TaskState = { ...task, id: "T-retry", dir: dir2, base_head: g("rev-parse", "HEAD").trim(), stage: "worker", round: 1, history: [] };
+	// «остатки» первого заезда: настоящие worktree + ветка тех же имён того же раунда
+	for (const s of ["sa", "sb"]) g("worktree", "add", "-q", path.join(dir2, "worktrees", s), "-b", sliceBranch("T-retry", 1, s), t2.base_head!);
+	await runTask(t2, {
+		agents,
+		sendTo,
+		alive: () => true,
+		notify: () => {},
+		spawnSliceWorker: async (_t, s) => ({ name: `${t2.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } }),
+		killAgent: (a) => killed.push(a.name),
+	});
+	assert.equal(t2.stage, "done", `повтор fan-out: stage=${t2.stage}: ${t2.notes}`);
+	assert.ok(fs.existsSync(path.join(repo, "sa.txt")) && fs.existsSync(path.join(repo, "sb.txt")), "повтор fan-out: слайсы смёржены в основное дерево");
+	assert.ok(!fs.existsSync(path.join(dir2, "worktrees", "sa")), "повтор fan-out: переиспользованные worktrees убраны по pass");
+}
 console.log("e2e-slices: OK");
