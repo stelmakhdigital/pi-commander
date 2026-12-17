@@ -34,9 +34,20 @@ export interface RpcAgentOptions {
 	resume?: boolean;
 }
 
+/** Отказ транспорта по кадру stdout: response с success:false; пустой текст ошибки
+ *  тоже отказ (`||`, а не `??`). Не-отказ — null. */
+export const responseError = (rec: { type?: unknown; success?: unknown; error?: unknown }): string | null =>
+	rec.type === "response" && rec.success === false ? (rec.error as string) || "rpc error" : null;
+
 export class RpcAgent {
 	alive = true;
+	/** Отказ транспорта (response success:false / процесс не запустился) — валит этап;
+	 *  обнуляется при каждом prompt(). Штатный вывод pi в stderr сюда НЕ попадает. */
 	lastError: string | null = null;
+	/** Диагностический хвост stderr pi (последние 200 символов): предупреждения там
+	 *  штатные, этап не валит — вставшего после warning'а агента ловят settled-детект
+	 *  watchdog'а и пробка живости. */
+	lastStderr: string | null = null;
 	lastSettledAt: string | null = null;
 	private proc!: ChildProcess;
 	private seq = 0;
@@ -67,7 +78,8 @@ export class RpcAgent {
 				try {
 					const rec = JSON.parse(l);
 					if (rec.type === "agent_settled") this.lastSettledAt = new Date().toISOString();
-					if (rec.type === "response" && rec.success === false) this.lastError = rec.error ?? "rpc error";
+					const te = responseError(rec);
+					if (te) this.lastError = te;
 				} catch {
 					// не наш формат — пропускаем (stdout должен только сливаться)
 				}
@@ -75,7 +87,7 @@ export class RpcAgent {
 		});
 		this.proc.stderr?.on("data", (chunk: Buffer) => {
 			const s = chunk.toString().trim();
-			if (s) this.lastError = s.slice(-200);
+			if (s) this.lastStderr = s.slice(-200); // диагностика, не триггер этапа
 		});
 		this.proc.on("exit", (code) => {
 			this.alive = false;
@@ -96,6 +108,9 @@ export class RpcAgent {
 	/** Отправить сообщение (аналог send-keys для tmux). Можно и многострочное. */
 	prompt(text: string): void {
 		if (!this.alive) throw new Error("rpc agent dead");
+		// Новый промпт — ошибка прошлого запуска не должна валить текущий этап
+		// (спека: порог — ошибка после начала этапа).
+		this.lastError = null;
 		// Новый prompt — предыдущий «turn завершён» больше ничего не значит: без сброса
 		// watchdog считал бы settled со времени прошлого ответа и нюдж ушёл бы сразу.
 		this.lastSettledAt = null;

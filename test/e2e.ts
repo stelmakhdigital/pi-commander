@@ -86,7 +86,9 @@ const p2 = runTask(t2, {
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «работает» (done-файла нет)
 fs.writeFileSync(path.join(dir2, ".abort"), "");
-await Promise.race([p2, new Promise((_, rej) => setTimeout(() => rej(new Error("abort не сработал")), 10_000))]);
+// clearTimeout: выигравшая гонка не держит event loop своим таймером
+let guard2: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p2, new Promise((_, rej) => (guard2 = setTimeout(() => rej(new Error("abort не сработал")), 10_000)))]).finally(() => clearTimeout(guard2));
 assert.ok(n2.some((t) => t.includes("T-abort") && t.includes("aborted")), "abort: цикл уведомил об остановке (и убрал worktrees)");
 console.log("e2e abort: OK");
 
@@ -102,9 +104,107 @@ const p3 = runTask(t3, {
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «зациклился» (done-файла нет)
 requestEscalation(t3, "нет нового прогресса 45 мин в этапе worker (nudge'ов: 2)");
-await Promise.race([p3, new Promise((_, rej) => setTimeout(() => rej(new Error("эскалация не сработала")), 10_000))]);
+let guard3: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p3, new Promise((_, rej) => (guard3 = setTimeout(() => rej(new Error("эскалация не сработала")), 10_000)))]).finally(() => clearTimeout(guard3));
 assert.equal(t3.stage, "escalated", `T-esc stage=${t3.stage}`);
 assert.ok((t3.notes ?? "").includes("watchdog") && (t3.notes ?? "").includes("нет нового прогресса"), "T-esc notes: причина watchdog");
 assert.equal(n3.length, 0, "T-esc: двойного notify нет (уведомил watchdog)");
 console.log("e2e watchdog-escalation: OK");
+
+// ошибка rpc-агента: транспорт вернул success:false — этап валится на первом же полле,
+// не дожидаясь жёсткого таймаута; эскалация с текстом ошибки в notes
+const dir4 = path.join(cwd, "T-err");
+fs.mkdirSync(path.join(dir4, "round-1"), { recursive: true });
+const t4: TaskState = { id: "T-err", dir: dir4, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n4: string[] = [];
+const p4 = runTask(t4, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	// worker «упал» до финального шага: отчёт есть, done-worker — нет
+	sendTo: (a) => { if (a.role === "worker") fs.writeFileSync(path.join(dir4, "round-1", "worker-report.md"), "# r\n## Статус: упал\n"); },
+	alive: () => true,
+	notify: (t) => n4.push(t),
+	agentError: (a) => (a.role === "worker" ? "provider: 429 rate limit" : null),
+});
+let guard4: ReturnType<typeof setTimeout> | undefined;
+await Promise.race([p4, new Promise((_, rej) => (guard4 = setTimeout(() => rej(new Error("ошибка агента не уронила этап")), 6_000)))]).finally(() => clearTimeout(guard4));
+assert.equal(t4.stage, "escalated", `T-err stage=${t4.stage}`);
+assert.ok((t4.notes ?? "").includes("429"), "T-err notes: текст ошибки агента");
+assert.ok(n4.some((t) => t.includes("T-err") && t.includes("ESCALATION")), "T-err: пользователь уведомлён");
+assert.ok(!n4.some((t) => t.includes("Экран")), "T-err: у rpc-актёра экрана нет — хвоста в уведомлении нет");
+console.log("e2e agent-error: OK");
+
+// смерть tmux-актёра: эскалация runTask (не только watchdog) несёт хвост его экрана —
+// иначе путь «панель умерла» даёт «мёртв» без экрана, и пользователь идёт смотреть панель вручную
+const dir5 = path.join(cwd, "T-pane");
+fs.mkdirSync(path.join(dir5, "round-1"), { recursive: true });
+const t5: TaskState = { id: "T-pane", dir: dir5, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n5: string[] = [];
+await runTask(t5, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%5" } }],
+	sendTo: () => {},
+	alive: () => false, // панель умерла до начала этапа
+	notify: (t) => n5.push(t),
+	paneTail: (a) => (a.name === "w" ? "pi упал\nuser@host ~ %" : null),
+});
+assert.equal(t5.stage, "escalated", `T-pane stage=${t5.stage}`);
+assert.ok(n5.some((t) => t.includes("Экран w: pi упал | user@host ~ %.")), "T-pane: эскалация по мёртвому tmux-актёру несёт хвост его экрана (формат как у watchdog)");
+assert.ok(!(t5.notes ?? "").includes("Экран"), "T-pane: notes — только причина, без хвоста экрана");
+console.log("e2e pane-tail escalation: OK");
+
+// отказ транспорта planner'а в Q&A — не «planner умер»: живой агент с ошибкой
+// рестартить не нужно, в причине должен быть текст ошибки
+const dir6 = path.join(cwd, "T-qaerr");
+fs.mkdirSync(path.join(dir6, "round-1"), { recursive: true });
+const t6: TaskState = { id: "T-qaerr", dir: dir6, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w", planner: "p" }, started_at: "" };
+const n6: string[] = [];
+await runTask(t6, {
+	agents: [
+		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%6" } },
+		{ name: "p", role: "planner", surface: { kind: "rpc" } },
+	],
+	sendTo: (a, line) => {
+		if (a.role === "worker" && line.includes("brief-worker")) fs.writeFileSync(path.join(dir6, "round-1", "ask-worker.md"), "[Q1] Что выбрать?");
+	},
+	alive: () => true,
+	notify: (t) => n6.push(t),
+	agentError: (a) => (a.role === "planner" ? "provider: 500 bad gateway" : null),
+});
+assert.equal(t6.stage, "escalated", `T-qaerr stage=${t6.stage}`);
+assert.ok((t6.notes ?? "").includes("500") && !(t6.notes ?? "").includes("умер"), "T-qaerr: причина — ошибка транспорта planner'а с текстом ошибки, а не «умер»");
+console.log("e2e qa agent-error: OK");
+
+// судья с отказом транспорта после невалидного JSON — не «агент умер»: живой судья
+// с ошибкой описывается ошибкой агента (иначе человек пойдёт рестартить живое)
+const dir7 = path.join(cwd, "T-jerr");
+fs.mkdirSync(path.join(dir7, "round-1"), { recursive: true });
+const t7: TaskState = { id: "T-jerr", dir: dir7, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w", planner: "p", judge: "j" }, started_at: "" };
+const n7: string[] = [];
+await runTask(t7, {
+	agents: [
+		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%7" } },
+		{ name: "p", role: "planner", surface: { kind: "tmux", target: "%8" } },
+		{ name: "j", role: "judge", surface: { kind: "rpc" } },
+	],
+	sendTo: (a, line) => {
+		const rd = path.join(dir7, line.match(/round-\d+/)![0]);
+		fs.mkdirSync(rd, { recursive: true });
+		if (a.role === "worker") {
+			fs.writeFileSync(path.join(rd, "worker-report.md"), "# r\n## Статус: done\n");
+			fs.writeFileSync(path.join(rd, "done-worker"), "");
+		} else if (a.role === "planner") {
+			fs.writeFileSync(path.join(rd, "planner-decision.md"), "# r\n");
+			fs.writeFileSync(path.join(rd, "done-planner"), "");
+		} else if (line.includes("brief-judge")) {
+			// финальный шаг сделан, но вердикт невалиден; дальше — отказ транспорта
+			fs.writeFileSync(path.join(rd, "judge-verdict.json"), "{ не JSON");
+			fs.writeFileSync(path.join(rd, "done-judge"), "");
+		}
+	},
+	alive: () => true,
+	notify: (t) => n7.push(t),
+	agentError: (a) => (a.role === "judge" ? "provider: 429 rate limit" : null),
+});
+assert.equal(t7.stage, "escalated", `T-jerr stage=${t7.stage}`);
+assert.ok((t7.notes ?? "").includes("429") && !(t7.notes ?? "").includes("агент умер"), "T-jerr: судья с отказом транспорта — ошибка агента, не «не выдал вердикт (агент умер)»");
+console.log("e2e judge agent-error: OK");
 console.log("e2e: OK (" + sent.length + " сообщений, " + task.history.map((h) => h.verdict).join("→") + ")");

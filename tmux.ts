@@ -14,14 +14,78 @@ export function sendLine(pane: string, line: string): void {
 	tmux("send-keys", "-t", pane, "Enter");
 }
 
+/** Имена оболочек в pane_current_command: панель с оболочкой вместо pi = агент мёртв.
+ *  "-" — login-оболочка (tmux показывает её так). Дополняется env PI_CMDER_SHELLS
+ *  (через запятую) — тот же приём, что env-пороги в wdConfig. */
+export const SHELL_CMDS: Set<string> = new Set([
+	"zsh", "bash", "sh", "fish", "login", "dash", "-",
+	...(process.env.PI_CMDER_SHELLS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+]);
+
+/** Панель жива, если не мертва и в ней крутится НЕ оболочка (pane_busy не используем:
+ *  tmux 3.x отдаёт пустую строку). Префикс «-» — login-оболочка: tmux показывает её как
+ *  argv[0] с дефисом («-zsh», «-bash»), каким бы именем она ни продолжалась. */
+export function paneLooksAlive(dead: boolean, cmd: string): boolean {
+	return !dead && !cmd.startsWith("-") && !SHELL_CMDS.has(cmd);
+}
+
+/** Состояние панели одним вызовом; бросает, если панели нет. */
+export function paneState(pane: string): { dead: boolean; cmd: string } {
+	const [deadField, cmdField = ""] = tmux("list-panes", "-t", pane, "-F", "#{pane_dead} #{pane_current_command}").split("\n")[0].split(" ");
+	return { dead: deadField === "1", cmd: cmdField };
+}
+
 export function isAlive(pane: string): boolean {
 	try {
-		tmux("list-panes", "-t", pane, "-F", "#{pane_id}");
-		return true;
+		const s = paneState(pane);
+		return paneLooksAlive(s.dead, s.cmd);
 	} catch {
 		return false;
 	}
 }
+
+/** Пробка живости: сразу после split-window в панели сидит оболочка-враппер
+ *  (pane_current_command обновляется ~раз в секунду), так что одиночное «мёртв»
+ *  на старте панели — ещё не смерть. Отвечает «мёртв» только после двух подряд
+ *  мёртвых показаний по target; первое «жив» сбрасывает счётчик. Счётчики по
+ *  target'ам независимы. Снимок передаётся аргументом — тестируется без tmux. */
+export function debouncedAlive(snapshot: (target: string) => boolean): (target: string) => boolean {
+	const deadStreak = new Map<string, number>();
+	return (target) => {
+		if (snapshot(target)) {
+			deadStreak.delete(target);
+			return true;
+		}
+		const streak = (deadStreak.get(target) ?? 0) + 1;
+		deadStreak.set(target, streak);
+		return streak < 2;
+	};
+}
+
+/** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
+ *  вырезаны (одинарные ломают кавычение строки в tmux). Каталог сессий — в одинарных
+ *  кавычках: tmux исполняет команду через оболочку, путь с пробелом без кавычек бита. */
+export function piPanelCmd(o: { sessionDir?: string; yolo?: boolean; boot: string }): string {
+	const sq = (s: string) => "'" + s.replace(/'/g, "") + "'";
+	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", sq(o.sessionDir)] : []), ...(o.yolo ? ["--yolo"] : [])];
+	return flags.join(" ") + " " + sq(o.boot);
+}
+
+/** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.
+ *  Любая ошибка tmux (панели уже нет, capture-pane упал) — "": эскалация должна уйти и без экрана. */
+export function capturePane(pane: string, lines = 30): string {
+	try {
+		return tmux("capture-pane", "-p", "-S", "-" + lines, "-t", pane);
+	} catch {
+		return "";
+	}
+}
+
+/** Хвост экрана агента в одну строку: пустые строки выкинуты, последние 8, через " | ".
+ *  Общая для watchdog и runTask (чистая текстовая функция — в tmux-слое, чтобы state.ts
+ *  не тянул watchdog и наоборот). */
+export const formatPaneTail = (t: string): string =>
+	t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");
 
 /** Новая detached-панель в окне conductor'а, запускающая command (например `pi '<bootstrap>'`).
  *  Возвращает pane id. Равномерная пересборка: иначе каждый split берёт половину предыдущей панели. */

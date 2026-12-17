@@ -27,6 +27,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { findActiveTasks, isActive, MAX_QA_PER_STAGE, parseSlices, readEscalation, readState, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
 import { statusSig } from "./git.ts";
+import { formatPaneTail } from "./tmux.ts";
 
 /** Пороги (мс): дефолты. Переопределяются env PI_CMDER_* и конструктором Watchdog'а. */
 export const WD = {
@@ -85,6 +86,9 @@ export interface WatchdogHooks {
 	actors: (t: TaskState) => Agent[];
 	/** Planner задачи (для nudge во время mid-round Q&A). */
 	plannerOf: (t: TaskState) => Agent | null;
+	/** Хвост экрана актёра (capture-pane); "" / null — экрана нет или он не снялся.
+	 *  Watchdog не знает о транспортах: решать, у кого есть экран, — вызывающему коду. */
+	paneTail?: (a: Agent) => string | null;
 }
 
 interface Markers {
@@ -396,7 +400,7 @@ export class Watchdog {
 		}
 	}
 
-	/** Найти актёра с read-loop по его сессии (rpc; tmux — sessionDir null). */
+	/** Найти актёра с read-loop по его сессии (rpc и панели conductor'а; чужая панель — sessionDir null). */
 	private detectLoop(t: TaskState, h: WatchdogHooks): { actor: Agent; detail: string } | null {
 		for (const a of h.actors(t)) {
 			const dir = h.sessionDir(t, a);
@@ -428,8 +432,15 @@ export class Watchdog {
 		fresh.stage = "escalated";
 		fresh.notes = `watchdog: ${reason}`;
 		saveState(fresh);
+		// хвост экрана актёров — чтобы видеть, чем именно закончился агент, не заглядывая в панель;
+		// пустые (панель не снялась / экрана нет) пропускаем, фильтра по транспорту нет — он в хуке
+		let tail = "";
+		for (const a of h.actors(t)) {
+			const f = formatPaneTail(h.paneTail?.(a) ?? "");
+			if (f) tail += ` Экран ${a.name}: ${f}.`;
+		}
 		h.notify(
-			`[commander] ${fresh.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.`,
+			`[commander] ${fresh.id}: ⚠ WATCHDOG — ${reason}. Задача остановлена (stage=escalated), агенты освобождены. pipeline_status → детали; дальше: запуск заново или помощь агенту через pipeline_send.` + tail,
 		);
 	}
 

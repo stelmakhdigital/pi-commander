@@ -80,7 +80,7 @@ git commit -m "tmux: живость панели по pane_current_command, об
 ## Task 2: Каталог сессий у панелей и команда запуска панели
 
 **Files:**
-- Modify: `state.ts` (`panelSessionDir`), `tmux.ts` (`piPanelCmd`), `index.ts` (`pipeline_register` kind=tmux-auto/split, хук `sessionDir`), `test/selfcheck.ts`, `test/tools.ts`
+- Modify: `state.ts` (`panelSessionDir`), `tmux.ts` (`piPanelCmd`), `index.ts` (`pipeline_register` kind=tmux-auto/split, хук `sessionDir`), `test/selfcheck.ts`
 
 **Interfaces:**
 - Consumes: `PIPELINE_DIR(cwd)` (state.ts), параметр `yolo` `pipeline_register` (уже есть).
@@ -166,7 +166,12 @@ Expected: FAIL — первый ассерт даёт `"timeout"` вместо `
 
 - [ ] **Step 3: Реализовать проброс ошибки**
 
-`rpc.ts`: в `prompt(line)` перед записью в stdin — `this.lastError = null` (значение имеет только ошибка текущего промпта).
+`rpc.ts`: в `prompt(line)` перед записью в stdin — `this.lastError = null` (значение имеет только ошибка
+текущего промпта). `lastError` обязан писать только отказ транспорта: `response` с `success: false`
+(`rec.error || "rpc error"`, чтобы пустая строка тоже считалась ошибкой) и отказ запустить процесс.
+Вывод pi в stderr — в отдельное диагностическое поле `lastStderr`, этап оно не валит: предупреждения в
+stderr штатные, а ложная эскалация стоит дороже пропущенной (решение оркестратора по ревью Task 3,
+спека обновлена).
 
 `state.ts`:
 - `LoopDeps.agentError?: (a: Agent) => string | null`; `WaitDeps` тоже получает `agentError?: () => string | null` и все места сборки `WaitDeps` (`waitDeps()`, Q&A-ожидание) его прокидывают;
@@ -207,10 +212,12 @@ git commit -m "ошибка агента валит этап вместо ожи
 `test/selfcheck.ts`, в существующий блок scheduler (после ассерта «очередь запустила живую задачу… дошёл до pass»):
 
 ```ts
-const doneLaunched = new Set(["T-s1"]);
-tickQueue(schedDeps(mkPool(), doneLaunched));
-assert.ok(!doneLaunched.has("T-s1"), "scheduler: id завершённой задачи убран из launched");
+fs.rmSync(path.join(cwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
+tickQueue(schedDeps(mkPool(), new Set(["T-s1"])));
+assert.ok(!doneLaunched.has("T-s1"), "scheduler: id снятой с диска задачи убран из launched");
 ```
+
+(точное имя переменной окружения каталога — как в существующем блоке; смысл: `launched` чистится по исчезновению задачи, а не по терминальной стадии —terminal-стадийный id снимает `launchTask.finally`.)
 
 - [ ] **Step 2: Убедиться, что тест падает**
 
@@ -219,7 +226,9 @@ Expected: FAIL — id остаётся в `launched`.
 
 - [ ] **Step 3: Реализовать prune**
 
-`scheduler.ts`, в начале `tickQueue` (после `const all = taskHistory(d.cwd)`): удалить из `d.launched` каждый id, которого нет в `all` или чья задача имеет терминальный `stage` (`done`/`escalated`/`aborted`). Обход — по уже прочитанному `all`, нового скана каталога нет.
+`scheduler.ts`, два шага:
+- `launchTask`: убрать id из `launched` по завершении `runTask` — `.finally(() => launched.delete(task.id))`. Значение `launched` теперь точное: «у этого процесса есть живой раннер задачи».
+- в начале `tickQueue` (после `const all = taskHistory(d.cwd)`): удалить из `d.launched` id задач, которых больше нет в `all` (каталог снят с диска). Обход — по уже прочитанному `all`, нового скана каталога нет. Ветка «stage терминальный» НЕ нужна: раннер сам снимет id, когда свернётся.
 
 - [ ] **Step 4: Написать падающие тесты на `pipeline_retry`**
 
@@ -244,7 +253,7 @@ Expected: FAIL — `pipeline_retry` не зарегистрирован.
 
 `state.ts`: `export const ESCALATE_FILE = ".escalate";` (константа уже есть внутри модуля — добавить `export`).
 
-`index.ts`, рядом с `pipeline_abort`: `pi.registerTool({ name: "pipeline_retry", ... parameters: Type.Object({ id: Type.String({ description: "id задачи (pipeline_status)" }) }) })`. Логика: `readState(cwd, p.id)`; нет → `Задача <id> не найдена (pipeline_status).`; `stage` не в `["escalated","aborted"]` → `Задача <id> не эскалирована (stage=<stage>) — продолжить можно только остановленную или эскалированную.`; иначе `fs.rmSync` с `force: true` для `.escalate` и `ABORT_FILE`, `launched.delete(p.id)` (prune из Task 4 шага 3 подстрахует на следующем тике), `stage = "queued"`, `stage_started_at = new Date().toISOString()`, `saveState`, ответ: `<id> снова в очереди (round <N>; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`
+`index.ts`, рядом с `pipeline_abort`: `pi.registerTool({ name: "pipeline_retry", ... parameters: Type.Object({ id: Type.String({ description: "id задачи (pipeline_status)" }) }) })`. Логика: `readState(cwd, p.id)`; нет → `Задача <id> не найдена (pipeline_status).`; `stage` не в `["escalated","aborted"]` → `Задача <id> не эскалирована (stage=<stage>) — продолжить можно только остановленную или эскалированную.`; иначе `fs.rmSync` с `force: true` для `.escalate` и `ABORT_FILE`, `stage = "queued"` (из `launched` id НЕ удалять: если старый раннер ещё сворачивается, очередь подождёт его сама и не поднимет второй раннер той же задачи), `stage_started_at = new Date().toISOString()`, `saveState`, ответ: `<id> снова в очереди (round <N>; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`
 
 - [ ] **Step 7: Прогнать тесты и закоммитить**
 
@@ -289,7 +298,7 @@ Expected: FAIL — `formatPaneTail` не определена / в тексте 
 
 `tmux.ts`: `capturePane(pane, lines = 30)` — `tmux("capture-pane", "-p", "-S", "-" + lines, "-t", pane)`, обёрнуто в `try/catch → ""`.
 
-`watchdog.ts`: `export const formatPaneTail = (t: string): string => t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");` В `escalate()` для tmux-актёров из `h.actors(t)` взять `h.paneTail?.(a)`, склеить непустые `formatPaneTail` в суффикс ` Экран <name>: <хвост>.` (через ` `) и добавить его в текст `h.notify`. `WatchdogHooks` получает `paneTail?: (a: Agent) => string | null`.
+`watchdog.ts`: `export const formatPaneTail = (t: string): string => t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");` В `escalate()` попросить `h.paneTail?.(a)` у каждого актёра из `h.actors(t)`, склеить непустые `formatPaneTail` в суффикс ` Экран <name>: <хвост>.` (через ` `) и добавить его в текст `h.notify`. Фильтра по типу транспорта в watchdog нет — решать, у кого есть экран, должно в вызывающем коде. `WatchdogHooks` получает `paneTail?: (a: Agent) => string | null`.
 
 `index.ts`: в хуках `wd.tick` — `paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null)`.
 

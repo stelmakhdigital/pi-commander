@@ -60,4 +60,38 @@ assert.ok((await out("pipeline_abort", { id: "T-nope" })).includes("не най�
 assert.ok((await out("pipeline_status", {})).includes("Активных нет"), "status: после abort активных нет");
 assert.ok(!(await out("pipeline_status", {})).includes("ждёт: w1"), "status: остановленная задача больше не держит агентов");
 
+// retry: эскалированную/остановленную задачу можно вернуть в очередь с её раунда
+mk("T-esc", "escalated");
+fs.writeFileSync(path.join(cwd, ".pi", "pipeline", "T-esc", ".escalate"), "причина");
+assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("в очереди"), "retry: эскалированная задача вернулась в очередь");
+assert.equal(readState(cwd, "T-esc")?.stage, "queued", "retry: stage=queued");
+assert.ok(!fs.existsSync(path.join(cwd, ".pi", "pipeline", "T-esc", ".escalate")), "retry: .escalate снят");
+assert.ok((await out("pipeline_retry", { id: "T-d" })).includes("не эскалирована"), "retry: завершённую задачу не перезапускает");
+assert.ok((await out("pipeline_retry", { id: "T-nope" })).includes("не найдена"), "retry: неизвестный id");
+// retry остановленной задачи: .abort снят, задача снова в очереди
+mk("T-ab", "aborted");
+fs.writeFileSync(path.join(cwd, ".pi", "pipeline", "T-ab", ".abort"), "");
+assert.ok((await out("pipeline_retry", { id: "T-ab" })).includes("в очереди"), "retry: остановленная задача вернулась в очередь");
+assert.ok(!fs.existsSync(path.join(cwd, ".pi", "pipeline", "T-ab", ".abort")), "retry: .abort снят");
+{
+	const r = readState(cwd, "T-esc")!;
+	assert.equal(r.round, 1, "retry: раунд сохранён");
+	assert.equal(r.history.length, 1, "retry: история раундов сохранена");
+}
+assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эскалирована (stage=queued)"), "retry: уже queued задачу вторично не перезапускаем");
+
+// dead=true: мёртвость — сырым снимком (tmuxAlive), как в pipeline_register, а не
+// защитной пробкой: сразу после первой смерти панели пробка ещё даёт «жив» и
+// фильтр отвечал «Мёртвых агентов нет» — человек оставался с мёртвым реестром.
+// Отдельный инстанс conductor'а: счётчики пробки обнулены, remove — первый вызов живости.
+{
+	const tools2 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commander({ registerTool: (t: { name: string }) => tools2.set(t.name, t as never), on: () => {} } as never);
+	const cwd2 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-dead-"));
+	const out2 = async (name: string, p: object) => (await tools2.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd2 })).content[0].text;
+	saveRegistry(cwd2, { agents: [{ name: "d1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
+	assert.ok((await out2("pipeline_remove", { dead: true })).includes("удалён: d1"), "remove dead=true: умершая панель удалена с первого вызова (без переэскалации пробкой)");
+	assert.ok(!(await out2("pipeline_agents", {})).includes("d1"), "remove dead=true: его нет в реестре");
+}
+
 console.log("tools: OK");

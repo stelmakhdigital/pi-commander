@@ -13,12 +13,14 @@ import { RpcAgent } from "./rpc.ts";
 import { head, isClean, isRepo } from "./git.ts";
 import {
 	ABORT_FILE,
+	ESCALATE_FILE,
 	PIPELINE_DIR,
 	ROLES,
 	atomicWrite,
 	findActiveTasks,
 	isClaiming,
 	isActive,
+	panelSessionDir,
 	readState,
 	requestEscalation,
 	saveState,
@@ -29,7 +31,7 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, createWindow, createPane, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -71,7 +73,11 @@ export default function commander(pi: ExtensionAPI) {
 		rpcAgents.set(a.name, new RpcAgent({ cwd: a.surface.cwd ?? cwd, model: a.surface.model, sessionDir, resume: hadBefore || dirHasSessions(sessionDir) }));
 	};
 
-	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
+	// Пробка для наблюдения: на старте панели первые ~секунду в ней оболочка-враппер —
+	// единственный «мёртв» не смерть (runTask проверяет живость на первом же витке).
+	// Одиночный снимок tmuxAlive в pipeline_register сознательно без пробки: там отказ немедленный верен.
+	const tmuxAliveProbed = debouncedAlive(tmuxAlive);
+	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAliveProbed(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
 	const sendTo = (a: Agent, line: string, cwd: string) => {
 		if (a.surface.kind === "tmux") {
 			sendLine(a.surface.target, line);
@@ -114,6 +120,11 @@ export default function commander(pi: ExtensionAPI) {
 		notify(`[commander] ${t.id}: ESCALATION — ${reason}`);
 	};
 
+	/** Сырой снимок живости (без пробки debouncedAlive): одиночное «мёртв» — уже ответ.
+	 *  Для одномоментных пользовательских выборок (dead=true в pipeline_remove);
+	 *  наблюдению (runTask/очередь/watchdog) пробка нужна — оболочка-враппер на старте панели. */
+	const aliveRaw = (a: Agent): boolean => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
+
 	/**
 	 * Единый корень проекта. Задачи создают инструменты (от ctx.cwd), а таймеры
 	 * очереди/watchdog его не получают: раздвоение = тихий стоп (задачи в одном
@@ -147,6 +158,12 @@ export default function commander(pi: ExtensionAPI) {
 		killAgent: (a) => {
 			if (a.name.includes("/")) dropRpc(a.name);
 		},
+		// отказ транспорта rpc-агента (response.success=false / spawn) — валит этап; stderr —
+		// диагностика (lastStderr), не триггер; tmux-агент ошибки не даёт, его смерть
+		// ловит живость (debouncedAlive)
+		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
+		// хвост экрана — эскалациям runTask (формат как у watchdog); у rpc-агента экрана нет
+		paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 	};
 
 	const launched = new Set<string>();
@@ -184,12 +201,19 @@ export default function commander(pi: ExtensionAPI) {
 				return s ? Date.now() - Date.parse(s) : null;
 			},
 			sessionDir: (t, a) => {
-				if (a.surface.kind !== "rpc") return null;
+				if (a.surface.kind === "tmux") {
+					// панель, поднятая conductor'ом (--session-dir), — каталог есть; чужая панель (kind=tmux) — null
+					const d = panelSessionDir(cwd, a.name);
+					return fs.existsSync(d) ? d : null;
+				}
 				if (a.name.includes("/")) return path.join(t.dir, "sessions", a.name.split("/").pop()!); // slice-агент
 				return rpcSessionDir(cwd, a.name);
 			},
 			actors: (t) => wdActors(cwd, t),
 			plannerOf: (t) => regAgent(cwd, t.agents?.planner) ?? null,
+			// чей экран есть — решает вызывающий код (watchdog про транспорты не знает);
+			// capturePane не бросает: панель не снялась — эскалация уходит без хвоста
+			paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
 	}, WD.tickMs);
 	wdTimer.unref();
@@ -398,7 +422,7 @@ export default function commander(pi: ExtensionAPI) {
 			const boot = `[pipeline] Ты агент ${p.name} в pipeline, роль: ${role}. Прочитай ${proto} (раздел «${role}» + общие правила + §Q&A) и ответь одним словом «готов». Задачи будут приходить как [pipeline T-... R-n → ${role}].`;
 			if (kind === "tmux") {
 				if (!p.pane) return text("Для kind=tmux нужен pane (например %12).");
-				if (!tmuxAlive(p.pane)) return text(`Панель ${p.pane} не найдена (tmux list-panes: проверь номер).`);
+				if (!tmuxAlive(p.pane)) return text(`Панель ${p.pane} не найдена или pi в ней не запущен (tmux list-panes: проверь номер).`); // после пробки живости: оболочка в панели — тоже сюда
 				// перезапись rpc-регистрации tmux-панелью: процесс-сирота держит занятость невидимо
 				dropRpc(p.name);
 				surface = { kind: "tmux", target: p.pane };
@@ -407,7 +431,10 @@ export default function commander(pi: ExtensionAPI) {
 				if (!source) return text("tmux-auto/split: pi не запущен внутри tmux (нет $TMUX_PANE). Возьми kind=tmux (свою панель) или kind=rpc.");
 				dropRpc(p.name);
 				try {
-					const cmd = `pi ${p.yolo ? "--yolo " : ""}'${boot}'`;
+					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
+					const sessionDir = panelSessionDir(cwd, p.name);
+					fs.mkdirSync(sessionDir, { recursive: true });
+					const cmd = piPanelCmd({ sessionDir, yolo: p.yolo, boot });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
 				} catch (e) {
@@ -477,7 +504,9 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
 			if (!reg.agents.length) return text("Реестр пуст — удалять некого.");
-			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !alive(a)) : [];
+			// мёртвых — сырым снимком (как pipeline_register): сразу после смерти панели
+			// пробка ещё отвечает «жив» и dead=true давало «Мёртвых агентов нет»
+			const targets = p.name ? reg.agents.filter((a) => a.name === p.name) : p.dead ? reg.agents.filter((a) => !aliveRaw(a)) : [];
 			if (p.name && !targets.length) return text(`Агент «${p.name}» не найден в реестре (pipeline_agents).`);
 			if (!p.name && !targets.length) return text(p.dead ? "Мёртвых агентов нет — реестр чистый." : "Укажи name или dead=true.");
 			const all = taskHistory(cwd); // один обход каталога на вызов
@@ -556,6 +585,35 @@ export default function commander(pi: ExtensionAPI) {
 		},
 		renderCall(args, theme) {
 			return new Text(theme.fg("toolTitle", theme.bold("pipeline_abort ")) + theme.fg("muted", args.id ?? "все активные"));
+		},
+	});
+
+	pi.registerTool({
+		name: "pipeline_retry",
+		label: "pipeline_retry",
+		description: "Вернуть остановленную или эскалированную задачу в очередь с её же раунда (раунд и артефакты сохранены, бриф раунда будет отправлен заново).",
+		parameters: Type.Object({
+			id: Type.String({ description: "id задачи (pipeline_status)" }),
+		}),
+		async execute(_id, p, _signal, _u, ctx) {
+			const cwd = rootOf(ctx.cwd);
+			const t = readState(cwd, p.id);
+			if (!t) return text(`Задача ${p.id} не найдена (pipeline_status).`);
+			if (t.stage !== "escalated" && t.stage !== "aborted")
+				return text(`Задача ${p.id} не эскалирована (stage=${t.stage}) — продолжить можно только остановленную или эскалированную.`);
+			fs.rmSync(path.join(t.dir, ESCALATE_FILE), { force: true });
+			fs.rmSync(path.join(t.dir, ABORT_FILE), { force: true });
+			// из launched id НЕ убираем: если старый раннер ещё сворачивается (между
+			// abort/эскалацией и retry прошёл меньше POLL_MS, и он ещё не отполнил
+			// маркер), очередь подождёт его сама — launchTask снимет id по завершении,
+			// второго раннера на той же задаче не будет
+			t.stage = "queued";
+			t.stage_started_at = new Date().toISOString();
+			saveState(t);
+			return text(`${t.id} снова в очереди (round ${t.round}; раунд и артефакты сохранены): стартует, когда набор агентов освободится. Бриф раунда будет отправлен заново.`);
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("pipeline_retry ")) + theme.fg("muted", args.id ?? "?"));
 		},
 	});
 }

@@ -3,12 +3,13 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, requestEscalation, readEscalation, type Agent, type Issue, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
-import { LineBuffer } from "../rpc.ts";
+import { LineBuffer, responseError } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
+import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -202,6 +203,9 @@ assert.equal(wdPrio.C.settledMs, 555, "конструктор-override: без o
 for (const k of ["PI_CMDER_TICK_MS", "PI_CMDER_MAX_NUDGES", "PI_CMDER_SETTLED_MS", "PI_CMDER_NU_IDLE_MS", "PI_CMDER_NU_INTERVAL_MS", "PI_CMDER_RECENT_WINDOW", "PI_CMDER_HARD_IDLE_MS"])
 	delete process.env[k];
 
+assert.equal(formatPaneTail("a\n\n  \nb"), "a | b", "tmux: хвост экрана схлопнут в одну строку");
+assert.equal(formatPaneTail(""), "", "tmux: пустой экран — пустая строка");
+
 // watchdog: без прогресса → nudge → авто-эскалация; есть прогресс → тишина
 const wdcwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wd-"));
 const wdir = path.join(wdcwd, ".pi", "pipeline", "T-wd");
@@ -215,7 +219,8 @@ const wd = new Watchdog({ nuIdleMs: 0, nuIntervalMs: 0, hardIdleMs: 400, stageHa
 const wactor: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
 const sent: string[] = [];
 const noted: string[] = [];
-const whooks = { alive: () => true, sendTo: (_a: Agent, l: string) => sent.push(l), notify: (t: string) => noted.push(t), settledAgo: () => null as number | null, sessionDir: () => null, actors: () => [wactor], plannerOf: () => null };
+// хвост даёт rpc-актёр: watchdog не должен фильтровать по типу транспорта (решает хук)
+const whooks = { alive: () => true, sendTo: (_a: Agent, l: string) => sent.push(l), notify: (t: string) => noted.push(t), settledAgo: () => null as number | null, sessionDir: () => null, actors: () => [wactor], plannerOf: () => null, paneTail: (a: Agent) => (a.surface.kind === "rpc" ? "pi закончился\nbudaev@host ~ %" : null) };
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 await wd.tick(wdcwd, whooks); // инициализация наблюдения
 await sleepMs(5);
@@ -230,6 +235,10 @@ await wd.tick(wdcwd, whooks); // → авто-эскалация, без нов�
 assert.equal(sent.length, 2, "watchdog: после эскалации nudge'ов нет");
 assert.equal(noted.length, 1, "watchdog: эскалация уведомлена");
 assert.ok(noted[0].includes("WATCHDOG") && noted[0].includes("T-wd"), "watchdog: текст эскалации");
+assert.ok(
+	noted[0].includes("Экран w1: pi закончился | budaev@host ~ %"),
+	"watchdog: эскалация использует хвост экрана актёра (транспорт не фильтрует)",
+);
 assert.equal(readState(wdcwd, "T-wd")?.stage, "escalated", "watchdog: stage=escalated на диске");
 assert.ok(readEscalation(wtask), "watchdog: .escalate-файл с причиной");
 await wd.tick(wdcwd, whooks); // после эскалации — тишина
@@ -305,8 +314,42 @@ assert.equal(sent4.length, 1, "ping-pong: то же содержимое — п�
 	assert.equal(readState(wdcwd6, "T-stale")?.stage, "done", "watchdog: завершённую задачу эскалация не затирает");
 	assert.equal(noted6.length, 0, "watchdog: ложного WATCHDOG-уведомления по done-задаче нет");
 	fs.writeFileSync(path.join(wdir6, "state.json"), JSON.stringify(stale)); // снова активная
-	(wd as any).escalate(stale, { ...whooks, notify: (t: string) => noted6.push(t) }, "тест");
+	// хук снят: эскалация без paneTail (панели нет / не снялась) обязана уведомлять и без хвоста
+	(wd as any).escalate(stale, { ...whooks, paneTail: undefined, notify: (t: string) => noted6.push(t) }, "тест");
 	assert.equal(readState(wdcwd6, "T-stale")?.stage, "escalated", "watchdog: активную задачу эскалация останавливает");
+	assert.equal(noted6.length, 1, "watchdog: эскалация без paneTail-хука уведомляет");
+	assert.ok(!noted6[0].includes("Экран"), "watchdog: без хука в уведомлении нет хвоста экрана");
+}
+
+// escalate: суффикс «Экран <name>: <хвост>.» склеивается по всем актёрам с непустым хвостом,
+// null/пустой хвост (панели нет / не снялась) пропускается
+{
+	const wdj = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wdtail-"));
+	const wdirj = path.join(wdj, ".pi", "pipeline", "T-tails");
+	fs.mkdirSync(path.join(wdirj, "round-1"), { recursive: true });
+	const tailsTask: TaskState = { ...wtask, id: "T-tails", dir: wdirj, cwd: wdj };
+	fs.writeFileSync(path.join(wdirj, "state.json"), JSON.stringify(tailsTask));
+	const notedTails: string[] = [];
+	const aRpc: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
+	const aPanel: Agent = { name: "p1", role: "planner", surface: { kind: "tmux", target: "%9" } };
+	const aGone: Agent = { name: "j1", role: "judge", surface: { kind: "tmux", target: "%10" } };
+	(wd as any).escalate(
+		tailsTask,
+		{
+			...whooks,
+			actors: () => [aRpc, aPanel, aGone],
+			// w1/p1 — хвосты есть (в т.ч. многострочный), j1 — null (панели уже нет)
+			paneTail: (a: Agent) => (a.name === "w1" ? "x\n\n  \ny" : a.name === "p1" ? "pi упал\nuser@host %" : null),
+			notify: (t: string) => notedTails.push(t),
+		},
+		"тест",
+	);
+	assert.equal(notedTails.length, 1, "tails: эскалация уведомлена");
+	assert.ok(
+		notedTails[0].includes("Экран w1: x | y. Экран p1: pi упал | user@host %."),
+		"tails: два хвоста склеены через пробел, каждый «Экран <name>: <хвост>.»",
+	);
+	assert.ok(!notedTails[0].includes("Экран j1"), "tails: null-хвост (панель не снялась) не попадает в уведомление");
 }
 
 // watchdog: rpc-актёр завершил turn, а done-файла нет → нюдж без idle-порога,
@@ -392,6 +435,59 @@ try {
 	fs.rmSync(tmpT, { recursive: true });
 }
 
+// живость tmux-панели: оболочка вместо pi = агент мёртв, процесс pi (в т.ч. вложенной
+// оболочкой) = жив; pane_dead=1 — мёртв независимо от команды
+assert.equal(paneLooksAlive(false, "node"), true, "tmux: панель с процессом pi жива");
+assert.equal(paneLooksAlive(false, "pi"), true, "tmux: pi вложенной оболочкой — жив");
+assert.equal(paneLooksAlive(false, "zsh"), false, "tmux: оболочка вместо pi = агент мёртв");
+// login-оболочку tmux показывает как argv[0] с дефисом: «-zsh» — тоже оболочка, не агент
+assert.equal(paneLooksAlive(false, "-zsh"), false, "tmux: login-оболочка (-zsh) = агент мёртв");
+assert.equal(paneLooksAlive(false, "-bash"), false, "tmux: login-оболочка (-bash) = агент мёртв");
+assert.equal(paneLooksAlive(true, "node"), false, "tmux: pane_dead=1 = мёртв");
+assert.ok(SHELL_CMDS.has("bash") && SHELL_CMDS.has("-"), "tmux: список оболочек полон");
+
+// пробка живости: сразу после создания панели в ней оболочка-враппер (pane_current_command
+// обновляется ~раз в секунду) — первое «мёртв» ещё не смерть. Снимок — аргумент, tmux не нужен.
+{
+const live = new Map<string, boolean>([["%a", true], ["%b", true]]);
+const probe = debouncedAlive((t) => live.get(t) ?? false);
+assert.equal(probe("%a"), true, "tmux: живое показание — жив");
+live.set("%a", false);
+assert.equal(probe("%a"), true, "tmux: первое «мёртв» — ещё жив (переходная оболочка на старте)");
+live.set("%a", false);
+assert.equal(probe("%a"), false, "tmux: два «мёртв» подряд — мёртв");
+live.set("%a", true);
+assert.equal(probe("%a"), true, "tmux: «жив» даёт жив");
+live.set("%a", false);
+assert.equal(probe("%a"), true, "tmux: «жив» сбросил счётчик — первое «мёртв» снова прощается");
+// независимость target'ов: счётчик %b не наследует историю %a
+live.set("%b", false);
+assert.equal(probe("%b"), true, "tmux: первый «мёртв» по %b — жив, несмотря на историю %a");
+live.set("%b", false);
+assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёртв, %a не помеха");
+assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
+}
+
+// команда запуска панели: --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+assert.equal(
+	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
+	"pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
+	"панель: флаги до промпта, вложенные кавычки вырезаны",
+);
+// tmux исполняет команду через оболочку: путь каталога с пробелом без кавычек = бита панель
+assert.equal(
+	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions", boot: "b" }),
+	"pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
+	"панель: путь с пробелом в одинарных кавычках (кавычки из самого пути вырезаны)",
+);
+assert.equal(
+	piPanelCmd({ sessionDir: "/tmp/it's", boot: "b" }),
+	"pi --session-dir '/tmp/its' 'b'",
+	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
+);
+assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
+assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
+
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.
 {
@@ -444,7 +540,8 @@ try {
 	const escalated: string[] = [];
 	const schedDeps = (pool: import("../scheduler.ts").AgentPool, launched: Set<string>) =>
 		({ cwd: scwd, pool, launched, notify: () => {}, escalate: (t: TaskState, r: string) => { escalated.push(`${t.id}:${r}`); (t as any).stage = "escalated"; (t as any).notes = r; fs.writeFileSync(path.join(t.dir, "state.json"), JSON.stringify(t)); } });
-	tickQueue(schedDeps(mkPool(), new Set()));
+	const liveLaunched = new Set<string>();
+	tickQueue(schedDeps(mkPool(), liveLaunched));
 	// ждём завершения фонового runTask (фейки пишут артефакты синхронно — секунды)
 	let stage = "";
 	for (let k = 0; k < 100; k++) {
@@ -453,6 +550,13 @@ try {
 		await new Promise((r) => setTimeout(r, 100));
 	}
 	assert.equal(stage, "done", "scheduler: очередь запустила живую задачу, цикл дошёл до pass");
+	assert.ok(!liveLaunched.has("T-s1"), "scheduler: id свёрнувшегося раннера убран из launched");
+	// launched чистится по исчезновению задачи с диска (каталог снят); терминальный
+	// stage здесь не проверяется — его id снимает сам свернувшийся раннер (finally)
+	fs.rmSync(path.join(scwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
+	const doneLaunched = new Set(["T-s1"]);
+	tickQueue(schedDeps(mkPool(), doneLaunched));
+	assert.ok(!doneLaunched.has("T-s1"), "scheduler: id снятой с диска задачи убран из launched");
 	// judge мёртв → эскалация без запуска
 	mkTask("T-s2", { worker: "sw", planner: "sp", judge: "sj" });
 	tickQueue(schedDeps(mkPool(["sj"]), new Set()));
@@ -515,6 +619,37 @@ try {
 		}
 	}
 	fs.rmSync(scwd, { recursive: true });
+}
+
+// ошибка rpc-агента валит этап сразу (waitForStage ждал бы done-файла вечно — гонка с таймаутом)
+{
+	// clearTimeout: выигравшая гонка не должна держать event loop своим таймером
+	const withTimeout = <T,>(p: Promise<T>, ms: number) => {
+		let t: ReturnType<typeof setTimeout> | undefined;
+		return Promise.race([p, new Promise<{ reason: "timeout" }>((r) => (t = setTimeout(() => r({ reason: "timeout" }), ms)))]).finally(() => clearTimeout(t));
+	};
+	const ecwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-agenterr-"));
+	const edir = path.join(ecwd, ".pi", "pipeline", "T-aerr");
+	fs.mkdirSync(path.join(edir, "round-1"), { recursive: true });
+	const etask: TaskState = { id: "T-aerr", dir: edir, base_head: null, cwd: ecwd, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w" }, started_at: "", stage_started_at: "" };
+	const eactor: Agent = { name: "w", role: "worker", surface: { kind: "rpc" } };
+	const edeps: LoopDeps = { agents: [eactor], sendTo: () => {}, alive: () => true, notify: () => {}, agentError: () => "provider: 429 rate limit" };
+	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), edeps, eactor), 5000))?.reason, "agent-error", "waitForStage: ошибка агента = провал этапа");
+	// триггер — только отказ транспорта: response с success:false; пустой текст ошибки
+	// тоже отказ (`||`, а не `??`), иначе `"error": ""` не уронил бы этап вообще
+	assert.equal(responseError({ type: "response", success: false, error: "" }), "rpc error", "responseError: пустой текст ошибки видим");
+	assert.equal(responseError({ type: "response", success: false, error: "provider: 429" }), "provider: 429", "responseError: текст ошибки");
+	assert.equal(responseError({ type: "response", success: true }), null, "responseError: success — не ошибка");
+	// stderr — диагностика (RpcAgent.lastStderr), этап не валит: обвязка пула (index.ts)
+	// читает только lastError — штатный warning есть, агент жив: ждём done-файл дальше
+	const transport = { lastError: null as string | null, lastStderr: null as string | null };
+	const sdeps: LoopDeps = { ...edeps, agentError: () => transport.lastError };
+	transport.lastStderr = "warning: штатный warning pi";
+	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), sdeps, eactor), 2500))?.reason, "timeout", "waitForStage: warning в stderr этап не валит");
+	// done-файл важнее ошибки: агент ошибся, но финальный шаг сделал
+	// (заодно добивает брошенную на stderr-гонке waitForStage — иначе она держала бы event loop)
+	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
+	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
 }
 
 console.log("selfcheck: OK");
