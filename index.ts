@@ -170,6 +170,10 @@ export default function commander(pi: ExtensionAPI) {
 		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
 		// хвост экрана — эскалациям runTask (формат как у watchdog); у rpc-агента экрана нет
 		paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
+		// нотка в уведомления о завершении (PASS/ESCALATION/aborted): подагенты по снапшотам
+		// и rpc-актёры по логам, ни одного tmux-вызова (noteRows — withTail=false); про основной
+		// tmux-worker нотка молчит: хвост экрана без отметки времени, возраст неоткуда
+		activityNote: (t) => staleDoneNote(t.stage, noteRows(t.cwd, t, Date.now())),
 	};
 
 	const launched = new Set<string>();
@@ -229,7 +233,7 @@ export default function commander(pi: ExtensionAPI) {
 	 *  по запросу человека) снимает экран tmux-панели; withTail=false — ни одного вызова
 	 *  tmux, живность по paneState. Мёртвый/спящий актёр не бросает: нет экрана/логов —
 	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
-	 *  Пригодится Task 5 (activityNote в уведомлениях о завершении) — сейчас зовётся из обеих печатей. */
+	 *  Пригодился Task 5: LoopDeps.activityNote собирает нотку уведомлений через noteRows. */
 	const agentRows = (cwd: string, a: Agent, now: number, withTail = true): ActorRow[] => {
 		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
 		let doing: string;
@@ -267,6 +271,22 @@ export default function commander(pi: ExtensionAPI) {
 		`  ${activityLine(rows[0])}`,
 		...rows.slice(1).map((r) => `      ⌄ ${activityLine(r)}`),
 	];
+
+	/** Строки для нотки «после завершения активен»: общие актёры задачи и их подагенты,
+	 *  ни одного tmux-вызова (withTail=false). В нотку — только строки с отметкой времени:
+	 *  снапшоты подагентов и rpc-лог (ageSec от ts/mtime); текст на экране tmux не датирован,
+	 *  «активен» по нему не скажешь. Зовут pipeline_status и LoopDeps.activityNote. */
+	const noteRows = (cwd: string, t: TaskState, now: number): ActorRow[] => {
+		const rows: ActorRow[] = [];
+		for (const name of [...new Set(Object.values(t.agents ?? {}))]) {
+			const a = regAgent(cwd, name);
+			if (!a) continue;
+			const rs = agentRows(cwd, a, now, false);
+			if (a.surface.kind === "rpc" && rs[0].doing !== "нет данных") rows.push(rs[0]);
+			rows.push(...rs.slice(1));
+		}
+		return rows;
+	};
 
 	/** По докам pi (extensions.md) ресурсы сессии обязаны закрываться в
 	 *  session_shutdown: после /new, /resume, /reload создаётся новый инстанс,
@@ -414,20 +434,14 @@ export default function commander(pi: ExtensionAPI) {
 				const age = Number.isFinite(startedAt) ? ` (${Math.max(0, Math.round((Date.now() - startedAt) / 60000))} мин в этапе)` : "";
 				const lines = [`${t.id}: stage=${t.stage} round=${t.round}/${t.max_rounds}${age}${t.agents ? ` [${Object.values(t.agents).join(", ")}]` : ""}`];
 				// «кто чем занят прямо сейчас»: актёры задачи и их подагенты; экран tmux
-				// снимается только здесь — этот инструмент дёргает человек, а не тики
-				const noteRows: ActorRow[] = [];
+				// снимается только здесь — этот инструмент дёргает человек, а не тики.
+				// Нотка — из noteRows (actёр там печатается всегда, фильтр нотки — в noteRows)
 				for (const name of [...new Set(Object.values(t.agents ?? {}))]) {
 					const a = regAgent(cwd, name);
 					if (!a) continue;
-					const rows = agentRows(cwd, a, Date.now());
-					lines.push(...activityBlock(rows));
-					// в нотку «после завершения активен» — только строки с отметкой времени:
-					// снапшоты подагентов и rpc-лог (ageSec от mtime); текст на экране tmux
-					// не датирован, «активен» по нему не скажешь
-					if (a.surface.kind === "rpc" && rows[0].doing !== "нет данных") noteRows.push(rows[0]);
-					noteRows.push(...rows.slice(1));
+					lines.push(...activityBlock(agentRows(cwd, a, Date.now())));
 				}
-				const actNote = staleDoneNote(t.stage, noteRows);
+				const actNote = staleDoneNote(t.stage, noteRows(cwd, t, Date.now()));
 				if (actNote) lines.push(actNote);
 				if (t.notes) lines.push(`notes: ${t.notes}`);
 				for (const h of t.history) lines.push(`round ${h.round}: ${h.verdict}${h.issues.length ? ` (${h.issues.length} issues)` : ""}${h.notes ? ` — ${h.notes}` : ""}`);
