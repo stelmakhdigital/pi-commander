@@ -4,12 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
-import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor, formatPaneTail } from "../watchdog.ts";
+import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer, responseError } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
-import { paneLooksAlive, debouncedAlive, piPanelCmd, SHELL_CMDS } from "../tmux.ts";
+import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -203,8 +203,8 @@ assert.equal(wdPrio.C.settledMs, 555, "конструктор-override: без o
 for (const k of ["PI_CMDER_TICK_MS", "PI_CMDER_MAX_NUDGES", "PI_CMDER_SETTLED_MS", "PI_CMDER_NU_IDLE_MS", "PI_CMDER_NU_INTERVAL_MS", "PI_CMDER_RECENT_WINDOW", "PI_CMDER_HARD_IDLE_MS"])
 	delete process.env[k];
 
-assert.equal(formatPaneTail("a\n\n  \nb"), "a | b", "watchdog: хвост экрана схлопнут в одну строку");
-assert.equal(formatPaneTail(""), "", "watchdog: пустой экран — пустая строка");
+assert.equal(formatPaneTail("a\n\n  \nb"), "a | b", "tmux: хвост экрана схлопнут в одну строку");
+assert.equal(formatPaneTail(""), "", "tmux: пустой экран — пустая строка");
 
 // watchdog: без прогресса → nudge → авто-эскалация; есть прогресс → тишина
 const wdcwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-wd-"));

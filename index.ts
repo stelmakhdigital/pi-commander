@@ -157,6 +157,8 @@ export default function commander(pi: ExtensionAPI) {
 		// диагностика (lastStderr), не триггер; tmux-агент ошибки не даёт, его смерть
 		// ловит живость (debouncedAlive)
 		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
+		// хвост экрана — эскалациям runTask (формат как у watchdog); у rpc-агента экрана нет
+		paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 	};
 
 	const launched = new Set<string>();

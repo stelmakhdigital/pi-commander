@@ -27,6 +27,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { findActiveTasks, isActive, MAX_QA_PER_STAGE, parseSlices, readEscalation, readState, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
 import { statusSig } from "./git.ts";
+import { formatPaneTail } from "./tmux.ts";
 
 /** Пороги (мс): дефолты. Переопределяются env PI_CMDER_* и конструктором Watchdog'а. */
 export const WD = {
@@ -72,10 +73,6 @@ export function wdConfig(): typeof WD {
 	}
 	return wdCache;
 }
-
-/** Хвост экрана агента в одну строку: пустые строки выкинуты, последние 8, через " | ". */
-export const formatPaneTail = (t: string): string =>
-	t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");
 
 export interface WatchdogHooks {
 	alive: (a: Agent) => boolean;

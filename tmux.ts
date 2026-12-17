@@ -81,6 +81,12 @@ export function capturePane(pane: string, lines = 30): string {
 	}
 }
 
+/** Хвост экрана агента в одну строку: пустые строки выкинуты, последние 8, через " | ".
+ *  Общая для watchdog и runTask (чистая текстовая функция — в tmux-слое, чтобы state.ts
+ *  не тянул watchdog и наоборот). */
+export const formatPaneTail = (t: string): string =>
+	t.split("\n").map((l) => l.trim()).filter(Boolean).slice(-8).join(" | ");
+
 /** Новая detached-панель в окне conductor'а, запускающая command (например `pi '<bootstrap>'`).
  *  Возвращает pane id. Равномерная пересборка: иначе каждый split берёт половину предыдущей панели. */
 export function createPane(sourcePane: string, command?: string): string {

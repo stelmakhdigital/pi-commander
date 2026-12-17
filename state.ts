@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { branchDelete, commitAll, merge, sliceBranch, worktreeAdd, worktreeRemove } from "./git.ts";
+import { formatPaneTail } from "./tmux.ts";
 
 export type Role = "worker" | "planner" | "judge";
 export const ROLES: Role[] = ["worker", "planner", "judge"];
@@ -299,7 +300,7 @@ export function parseVerdict(file: string): { verdict: string; issues: Issue[]; 
 
 export interface StageResult {
 	ok: boolean;
-	reason: "ok" | "dead" | "aborted" | "escalated" | "qa-loop" | "no-planner" | "qa-dead" | "agent-error";
+	reason: "ok" | "dead" | "aborted" | "escalated" | "qa-loop" | "no-planner" | "qa-dead" | "qa-agent-error" | "agent-error";
 }
 
 interface WaitDeps {
@@ -335,9 +336,10 @@ async function waitWhileAlive(ok: () => boolean, w: WaitDeps): Promise<"ok" | "a
 	}
 }
 
-async function waitForVerdict(file: string, w: WaitDeps) {
+async function waitForVerdict(file: string, w: WaitDeps): Promise<{ v: { verdict: string; issues: Issue[]; notes?: string } | null; why: "ok" | "aborted" | "dead" | "escalated" | "agent-error" }> {
 	const r = await waitWhileAlive(() => parseVerdict(file) !== null, w);
-	return r === "ok" ? parseVerdict(file) : null;
+	// why наружу: отказ транспорта судьи ≠ его смерть — тексты эскалации должны различать
+	return { v: r === "ok" ? parseVerdict(file) : null, why: r };
 }
 
 export interface LoopDeps {
@@ -351,6 +353,10 @@ export interface LoopDeps {
 	killAgent?: (a: Agent) => void;
 	/** Последняя ошибка транспорта агента (rpc: `response.success === false`); tmux — null. */
 	agentError?: (a: Agent) => string | null;
+	/** Хвост экрана агента (tmux: capture-pane); rpc / панель не снялась — null. Нужен
+	 *  эскалациям runTask в том же формате, что у watchdog: «панель умерла» без экрана —
+	 *  пользователь идёт смотреть панель руками. */
+	paneTail?: (a: Agent) => string | null;
 }
 
 /**
@@ -394,7 +400,7 @@ export async function waitForStage(task: TaskState, rd: string, deps: LoopDeps, 
 				agentError: () => deps.agentError?.(planner) ?? null,
 				notify: deps.notify,
 			});
-			if (wq !== "ok") return { ok: false, reason: wq === "aborted" ? "aborted" : "qa-dead" };
+			if (wq !== "ok") return { ok: false, reason: wq === "aborted" ? "aborted" : wq === "agent-error" ? "qa-agent-error" : "qa-dead" };
 			await deps.sendTo(actor, `[pipeline ${task.id} R${task.round} → worker] Ответы архитектора: ${answers}. Продолжи задачу, финальный шаг без изменений.`);
 		}
 		// ошибка транспорта актёра валит этап сразу (не ждать жёсткого таймаута);
@@ -422,11 +428,14 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		task.stage_started_at = new Date().toISOString();
 		saveState(task);
 	};
-	const escalate = (reason: string) => {
+	const escalate = (reason: string, actor?: Agent) => {
 		task.stage = "escalated";
 		task.notes = reason;
 		saveState(task);
-		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}`);
+		// хвост экрана tmux-актёра — тот же формат, что у watchdog'а: видно, чем закончился
+		// агент, не заглядывая в панель; пустой (экрана нет / не снялся) пропускаем
+		const f = actor ? formatPaneTail(deps.paneTail?.(actor) ?? "") : "";
+		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}${f ? ` Экран ${actor!.name}: ${f}.` : ""}`);
 	};
 	/** Watchdog уже уведомил — runTask молча останавливается (двойной notify не нужен). */
 	const checkEsc = (): boolean => {
@@ -496,14 +505,16 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		const vf = path.join(rd, "judge-verdict.json");
 		// waitForVerdict сам проверяет файл на первом же полле — предварительный
 		// parseVerdict был только лишним чтением того же файла
-		let v = await waitForVerdict(vf, wv);
-		if (!v) {
+		let vr = await waitForVerdict(vf, wv);
+		if (!vr.v) {
 			// один запрос на переписывание, повторное ожидание
 			await sendTo(agent, `[pipeline ${task.id}] ${vf} невалидный JSON. Перезапиши по шаблону PROTOCOL.md §judge (verdict + issues).`);
-			v = await waitForVerdict(vf, wv);
-			if (!v) return { fail: "судья не выдал валидный judge-verdict.json (агент умер)" };
+			vr = await waitForVerdict(vf, wv);
+			// отказ транспорта ≠ смерть: живой судья с ошибкой описывается ошибкой агента,
+			// а не «(агент умер)» под рестарт
+			if (!vr.v) return { fail: vr.why === "agent-error" ? agentErrText(agent, "judge") : "судья не выдал валидный judge-verdict.json (агент умер)" };
 		}
-		return { v };
+		return { v: vr.v };
 	};
 
 	try {
@@ -517,7 +528,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				setStage("planner");
 				const planner = agentFor("planner");
 				if (!planner) return escalate("нет агента с ролью planner в наборе задачи");
-				if (!alive(planner)) return escalate(`агент ${planner.name} (planner): мёртв`);
+				if (!alive(planner)) return escalate(`агент ${planner.name} (planner): мёртв`, planner);
 				if (!deps.spawnSliceWorker) return escalate("sliced-режим: нет транспорта для slice-воркеров (нужен rpc)");
 				const spawnSlice = deps.spawnSliceWorker;
 				sendStage(planner, rd, "brief-decompose.md", buildDecomposeBrief(task));
@@ -526,8 +537,8 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				const dr = await waitWhileAlive(() => parseSlices(sf, maxS) !== null, waitDeps(planner, `${task.id} decompose ${planner.name}`));
 				if (dr === "aborted") return stopAborted();
 				if (dr === "escalated") { checkEsc(); return; }
-				if (dr === "agent-error") return escalate(agentErrText(planner, "planner"));
-				if (dr !== "ok") return escalate(`planner не выдал валидный slices.json (${dr === "dead" ? `агент ${planner.name} умер` : "недопустимый формат: массив из 2..${maxS} объектов {name, scope, brief}"})`);
+				if (dr === "agent-error") return escalate(agentErrText(planner, "planner"), planner);
+				if (dr !== "ok") return escalate(`planner не выдал валидный slices.json (${dr === "dead" ? `агент ${planner.name} умер` : "недопустимый формат: массив из 2..${maxS} объектов {name, scope, brief}"})`, planner);
 				const slices = parseSlices(sf, maxS)!;
 				// 2) slice-воркеры параллельно, каждый в своём worktree
 				setStage("worker");
@@ -570,21 +581,27 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				setStage("worker");
 				const worker = agentFor("worker");
 				if (!worker) return escalate("нет агента с ролью worker в наборе задачи");
-				if (!alive(worker)) return escalate(`агент ${worker.name} (worker): мёртв`);
+				if (!alive(worker)) return escalate(`агент ${worker.name} (worker): мёртв`, worker);
 				const rd = rdOf(task.round);
 				sendStage(worker, rd, "brief-worker.md", buildBrief(task, "worker"));
 				const w = await waitForStage(task, rd, deps, worker);
 				if (!w.ok) {
 					if (w.reason === "aborted") return stopAborted();
 					if (w.reason === "escalated") { checkEsc(); return; }
+					const plannerA = agentFor("planner");
 					const reasons: Record<string, string> = {
 						dead: `агент ${worker.name} (worker): мёртв (панель/процесс пропал)`,
 						"agent-error": agentErrText(worker, "worker"),
 						"qa-loop": `worker зациклится на вопросах (> ${MAX_QA_PER_STAGE} Q&A за этап)`,
 						"no-planner": "worker ждёт ответа, но planner недоступен",
 						"qa-dead": "planner умер во время ответа на mid-round вопросы",
+						// отказ транспорта planner'а — не смерть: живой агент с ошибкой,
+						// рестартить не нужно, важен текст ошибки
+						"qa-agent-error": plannerA ? agentErrText(plannerA, "planner") : "planner: ошибка агента во время ответа на mid-round вопросы",
 					};
-					return escalate(reasons[w.reason]);
+					// актёр для хвоста экрана: в Q&A-провалах — planner (он отвечал), иначе worker
+					const qaFail = w.reason === "qa-dead" || w.reason === "qa-agent-error";
+					return escalate(reasons[w.reason], (qaFail ? plannerA : undefined) ?? worker);
 				}
 			}
 
@@ -594,7 +611,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 			const [pr, jr] = await Promise.all([plannerStage(), judgeStage()]);
 			if (aborted()) return stopAborted();
 			if (checkEsc()) return;
-			if (!jr.v) return escalate(jr.fail!);
+			if (!jr.v) return escalate(jr.fail!, agentFor("judge"));
 			const v = jr.v;
 			task.history.push({ round: task.round, verdict: v.verdict, issues: v.issues, notes: v.notes });
 			saveState(task);
@@ -608,8 +625,8 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				return escalate(`judge: blocked — ${v.notes ?? "не может оценить (spec противоречив?)"}`);
 			}
 			if (!pr.ok) {
-				if (pr.reason === "agent-error") return escalate(agentErrText(agentFor("planner")!, "planner"));
-				return escalate(`planner не выдал решение (${pr.reason}) — R-требования к раунду ${task.round + 1} не готовы; вердикт судьи: revise, issues в round-${task.round}/judge-verdict.json`);
+				if (pr.reason === "agent-error") return escalate(agentErrText(agentFor("planner")!, "planner"), agentFor("planner")!);
+				return escalate(`planner не выдал решение (${pr.reason}) — R-требования к раунду ${task.round + 1} не готовы; вердикт судьи: revise, issues в round-${task.round}/judge-verdict.json`, agentFor("planner"));
 			}
 			const prevIssues = task.history.length > 1 ? task.history[task.history.length - 2].issues : [];
 			if (isCycle(prevIssues, v.issues)) {

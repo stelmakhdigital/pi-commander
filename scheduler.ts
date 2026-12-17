@@ -28,6 +28,8 @@ export interface AgentPool {
 	killAgent(a: Agent): void;
 	/** последняя ошибка транспорта агента (rpc: `response.success === false`); tmux — null */
 	agentError?(a: Agent): string | null;
+	/** хвост экрана агента (tmux: capture-pane); rpc / панель не снялась — null */
+	paneTail?(a: Agent): string | null;
 }
 
 export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: string; planner?: string; judge?: string }): { agents: Agent[]; problems: string[] } {
@@ -97,6 +99,7 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 		},
 		killAgent: (a) => pool.killAgent(a),
 		agentError: (a) => pool.agentError?.(a) ?? null,
+		paneTail: (a) => pool.paneTail?.(a) ?? null,
 	};
 }
 
