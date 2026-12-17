@@ -10,6 +10,7 @@ import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
+import { subagentRows } from "../activity.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -487,6 +488,35 @@ assert.equal(
 );
 assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
+
+// снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.
+// Без «молчит» в модуле — там только флаг stale.
+{
+const ad = fs.mkdtempSync(path.join(os.tmpdir(), "commander-act-"));
+const snap = (name: string, body: object, ageMs: number) => {
+	const p = path.join(ad, "artifacts", "parent1", `${name}.activity.json`);
+	fs.mkdirSync(path.dirname(p), { recursive: true });
+	fs.writeFileSync(p, JSON.stringify({ v: 1, childId: name, ts: NOW - ageMs, ...body }));
+	fs.utimesSync(p, new Date(NOW - ageMs), new Date(NOW - ageMs));
+	return p;
+};
+const NOW = 1_800_000_000_000;
+snap("repro-a1", { toolActive: true, toolName: "bash", agentActive: true }, 1_000);
+snap("tester-a2", { providerActive: true, agentActive: true }, 41_000);
+snap("scout-a3", { agentActive: false, turnActive: false }, 2_000);
+const dead = snap("old-a4", { toolActive: true, toolName: "read", agentActive: true }, 30 * 3_600_000);
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), "{не json");
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl"), "{}\n");
+const rows = subagentRows(ad, NOW);
+assert.deepEqual(
+	rows.map((r) => [r.who, r.doing, r.stale]),
+	[["repro-a1", "bash", false], ["scout-a3", "пауза", false], ["tester-a2", "ожидает модели", true]],
+);
+assert.ok(rows[0].ageSec === 1 && rows[2].ageSec === 41, "ageSec — целые секунды от переданного now");
+assert.ok(!fs.existsSync(dead), "снапшот старше SNAPSHOT_TTL_MS удалён");
+assert.ok(fs.existsSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl")), "уборка не трогает .jsonl");
+assert.deepEqual(subagentRows(path.join(ad, "нет-такого"), NOW), [], "нет каталога — пустой список, не исключение");
+}
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.
