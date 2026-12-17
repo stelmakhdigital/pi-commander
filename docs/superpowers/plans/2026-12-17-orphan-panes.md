@@ -1,0 +1,162 @@
+# Уборка панелей-сирот Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** панель, в которой pi уже нет, закрывается сама и сообщает о себе, а не висит половиной окна.
+
+**Architecture:** ребёнок при создании панели оставляет на диске след (`<имя>-<id>.pane` с pane id), уборщик любого хозяина проверяет живость по следу, а не по памяти процесса. Правило одно на два репозитория: панель мертва ИЛИ в ней снова оболочка + след старше grace → `kill-pane`, хвост экрана в уведомление.
+
+**Tech Stack:** TypeScript без сборки (jiti), node:fs, tmux CLI; тесты — `npm test` (pi-commander) и `node test/subagents.test.mjs` (pi-extensions).
+
+**Spec:** `docs/superpowers/specs/2026-12-17-orphan-panes-design.md` (в pi-commander)
+
+## Global Constraints
+
+- Работаем в **двух репозиториях**, каждая задача знает только свой:
+  - `PI_CMDER = /Users/budaev/Code/PI_AGENT/pi-commander`, ветка `feat/orphan-panes` (создаётся от `master` **после** мержа `feat/agent-transparency`);
+  - `PI_EXT = /Users/budaev/.pi/agent/git/github.com/stelmakhdigital/pi-extensions`, ветка `feat/orphan-panes` от `master`.
+- Grace подагента — **120 с** (`ORPHAN_GRACE_MS = 120_000`), панели из реестра — **600 с** (`PANEL_GRACE_MS = 600_000`). В env не выносим.
+- Молча закрывать нельзя: перед `kill-pane` — хвост экрана в уведомление (формат `formatPaneTail`), упал capture — уведомление уходит без хвоста, но не молчит.
+- `capture-pane` в регулярных тиках запрещён: один `list-panes -a -F` на свип, `capture-pane` — только в момент закрытия.
+- Никогда не закрываем: свою панель (`$TMUX_PANE`), панель с живым pi, панель без нашего следа, панель моложе grace, чужой терминал.
+- `npm test` (pi-commander) и `node test/subagents.test.mjs` (pi-extensions) проходят без живого tmux: критерий сироты — чистая функция над снимком панелей.
+- Русские строки, стиль репо, таб-отступы. Новых зависимостей нет.
+
+## Review Focus
+
+- **Стартовый shell — не сирота:** панель законно сидит в оболочке первые `shellReadyMs` (700 мс) и дольше при медленном старте; grace обязан побеждать это, иначе уборщик режет стартующих.
+- **Панели уже нет в tmux** (умерла вместе с pi): след удаляется молча, уведомления нет — человек не обязан читать про то, чего не видит.
+- **Два уборщика на одном следе** (расширение и conductor): операция идемпотентна, второй видит «панели нет» и молча убирает след.
+- **След побит/непарсится** — кандидата нет, файл не трогаем: лучше висящее окно, чем закрытый чужой терминал.
+- **Своя панель и панель, где человек печатает** — не закрываются ни при каком возрасте.
+
+---
+
+### Task 1 (PI_EXT): след панели при создании и при закрытии
+
+**Files:**
+- Modify: `extensions/subagents/index.ts` (запись/удаление следа рядом с `createSurface` и `close`)
+- Modify: `extensions/subagents/tmux-backend.ts` (если удаление удобнее внутри `close`)
+- Test: `test/subagents.test.mjs`
+
+**Interfaces:**
+- Consumes: `r.activityFile` (уже есть: `<artifacts>/<parentId>/<slug>-<id>.activity.json`), `surface.target` (pane id, известен после `createSurface`).
+- Produces: `paneRecordFile(activityFile: string): string` — `<тот же путь>.pane` (то есть `…<slug>-<id>.pane`); в файле одна строка — pane id; `writePaneRecord(r)`, `dropPaneRecord(r)`.
+
+- [ ] **Step 1: Падающий тест** в `test/subagents.test.mjs` (рядом с `buildLaunchScript`-checks, свой `mkdtempSync`): `paneRecordFile("/tmp/x/repro-a1.activity.json")` === `"/tmp/x/repro-a1.pane"`; запись/чтение через `writePaneRecord`/`existsSync`; повторная запись перезаписывает; `dropPaneRecord` удаляет и не бросает, если файла нет.
+
+```js
+await check("pane record путь и цикл", () => {
+  assert(paneRecordFile("/tmp/x/repro-a1.activity.json") === "/tmp/x/repro-a1.pane", "имя следа");
+  const dir = mkdtempSync(join(tmpdir(), "sub-pane-"));
+  const r = { id: "a1", activityFile: join(dir, "repro-a1.activity.json") };
+  writePaneRecord(r, "%42");
+  assert(readFileSync(join(dir, "repro-a1.pane"), "utf8").trim() === "%42", "содержимое — pane id");
+  dropPaneRecord(r); dropPaneRecord(r);
+  assert(!existsSync(join(dir, "repro-a1.pane")), "удалено");
+});
+```
+
+- [ ] **Step 2: Убедиться, что тест падает** (`Cannot read/write undefined` или `paneRecordFile is not exported`).
+
+- [ ] **Step 3: Реализовать** три экспорта в `index.ts`; запись — сразу после успешного `createSurface` (панель есть, pi ещё не стартовал: след должен существовать и для «pi не поднялся»), удаление — там, где уже зовётся `ensureBackend().close(...)` (`index.ts:325,791,992,1228`). Ошибки записи/удаления глотать: след — удобство, а не условие жизни ребёнка.
+
+- [ ] **Step 4: `node test/subagents.test.mjs` → PASS** (остальные проверки файла не сломаны), затем `npm test` в PI_EXT целиком.
+
+- [ ] **Step 5: Коммит** `subagents: след панели (pane id) рядом со снапшотом активности`
+
+---
+
+### Task 2 (PI_EXT): реклеймер — закрытие мёртвых панелей по следу
+
+**Files:**
+- Modify: `extensions/subagents/index.ts` (чистый критерий + проход по следу на старте инстанса и в `watchTick`)
+- Test: `test/subagents.test.mjs`
+
+**Interfaces:**
+- Consumes: `paneRecordFile`, `readSnapshot` (уже), `ensureBackend().close`, `createTmuxBackend().captureTail`.
+- Produces: `orphanCandidate(o: { paneId: string; ageMs: number; now: number; panes: Map<string, { dead: boolean; cmd: string }>; selfPane: string; graceMs: number }): boolean`; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, now, graceMs, close: (paneId, tail) => void): string[]` (возвращает закрытые pane id).
+
+- [ ] **Step 1: Падающий тест** — чистый критерий на снимке, tmux не нужен:
+
+```js
+const P = (cmd, dead = false) => new Map([["%1", { dead, cmd }]]);
+assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("zsh"), selfPane: "%0", graceMs: 120_000 }), "оболочка вместо pi");
+assert(!orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("pi"), selfPane: "%0", graceMs: 120_000 }), "живой pi не трогаем");
+assert(!orphanCandidate({ paneId: "%1", ageMs: 5_000, now: 0, panes: P("zsh"), selfPane: "%0", graceMs: 120_000 }), "моложе grace — старт");
+assert(!orphanCandidate({ paneId: "%0", ageMs: 300_000, now: 0, panes: P("zsh"), selfPane: "%0", graceMs: 120_000 }), "свою панель не трогаем");
+assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("zsh", true), selfPane: "%0", graceMs: 120_000 }), "pane_dead");
+```
+
+Второй тест: `sweepPaneRecords` на `mkdtemp`-дереве со следами (`%1.pane` — оболочка, старше grace; `%2.pane` — живой pi; битый файл) закрывает ровно `%1`, битый след оставляет, список возвращает.
+
+- [ ] **Step 2: Убедиться, что тест падает.**
+
+- [ ] **Step 3: Реализовать.** `SHELL_COMMANDS` — то, что tmux показывает вместо pi: `zsh -zsh bash -bash sh fish dash` (login-форма с дефисом обязательна). Список панелей одним `list-panes -a -F "#{pane_id} #{pane_dead} #{pane_current_command}"`. Один проход на старте инстанса (`activate`) + один раз в `N` тиков при живых детях; `captureTail(target, 8)` → `ui.notify` в момент закрытия → `close` → `dropPaneRecord`. `ui.notify`: `subagents: закрыл панель %1 (repro): pi вышел 5 мин назад · <хвост>`.
+
+- [ ] **Step 4: `node test/subagents.test.mjs` → PASS**, `npm test` целиком.
+
+- [ ] **Step 5: Коммит** `subagents: реклеймер мёртвых панелей по следу`
+
+---
+
+### Task 3 (PI_CMDER): критерий сироты и свип панелей из реестра
+
+**Files:**
+- Create: `orphans.ts`
+- Modify: `index.ts` (вызов в существующем `wdTimer`-тике), `tmux.ts` (`listPanes()` — один `list-panes -a`)
+- Test: `test/selfcheck.ts`
+
+**Interfaces:**
+- Consumes: `SHELL_CMDS`/`paneState` (`tmux.ts`), `loadRegistry`, `notify`, `capturePane`/`formatPaneTail`.
+- Produces: `type PaneInfo = { dead: boolean; cmd: string }`; `listPanes(): Map<string, PaneInfo>`; `orphanRows(now, panes, agents, graceMs): { name: string; pane: string; tail: string }[]`; `PANEL_GRACE_MS = 600_000`.
+
+- [ ] **Step 1: Падающий тест** в `test/selfcheck.ts` (снимок панелей передаётся, tmux не дёргается): агент с панелью в оболочке и `registeredAt` старше `PANEL_GRACE_MS` → строка в ответе; агент с живым pi → пусто; своя панель (`selfPane`) → пусто; панель, которой нет в снимке → пусто (её уже нет).
+
+- [ ] **Step 2: Убедиться, что тест падает** (`Cannot find module '../orphans.ts'`).
+
+- [ ] **Step 3: Реализовать** `orphans.ts` (чистые функции, импорты только `node:fs`/`node:path`) и `listPanes()` в `tmux.ts` (одна команда, ошибки → пустая карта). Проводка в `index.ts`: в `wdTimer`-тике раз в ~30 с (счётчик тиков), `notify` с хвостом, `tmux kill-pane`, `dropRpc` не нужен (панель не rpc).
+
+- [ ] **Step 4: `npm test` → PASS**, коммит `feat: закрытие панелей-сирот из реестра (оболочка вместо pi)`
+
+---
+
+### Task 4 (PI_CMDER): свип по следу подагентов
+
+**Files:**
+- Modify: `orphans.ts`, `index.ts`
+- Test: `test/selfcheck.ts`
+
+**Interfaces:**
+- Consumes: `listPanes`, `orphanRows`, след `*.pane` (Task 1 PI_EXT) в `panelSessionDir(cwd,name)/artifacts/*/*.pane`, `SNAPSHOT_TTL_MS` (уборка старых следов).
+- Produces: `subagentOrphans(cwd, panes, now): { pane: string; record: string; name: string }[]`.
+
+- [ ] **Step 1: Падающий тест** на `mkdtemp`-дереве: след `%9` рядом со снапшотом, в снимке `%9` — оболочка, след старше `ORPHAN_GRACE_MS` → кандидат; след с живым pi → нет; битый след → нет и не удалён; след панели, которой нет в снимке → не кандидат (её уже нет, удаление следа — Task 5-ом, не здесь).
+
+- [ ] **Step 2: Убедиться, что тест падает.**
+
+- [ ] **Step 3: Реализовать** обход `agents/*/sessions/artifacts/*/*.pane` (один `readdir` на уровень, как `subagentRows`), возраст — `mtimeMs` следа; в `index.ts` тем же тиком: закрыть, `notify` `[commander] закрыл панель %9 (подагент w1/repro): pi вышел 3 мин назад · <хвост>`, удалить след.
+
+- [ ] **Step 4: `npm test` → PASS**, коммит `feat: conductor закрывает панели подагентов по следу`
+
+---
+
+### Task 5 (PI_CMDER): `pipeline_clean` и документация
+
+**Files:**
+- Modify: `index.ts` (новый инструмент), `README.md`, `roadmap.md`
+- Test: `test/tools.ts`
+
+**Interfaces:**
+- Consumes: `orphanRows`, `subagentOrphans`, `listPanes`.
+- Produces: `pipeline_clean {name?}` — закрывает кандидатов **без ожидания grace** (по явному запросу человека), отвечает списком и отказами.
+
+- [ ] **Step 1: Падающий тест** в `test/tools.ts`: вне tmux `pipeline_clean` отвечает внятным текстом («tmux недоступен» / «сирот нет»), реестр не меняет; вызов с `name` по несуществующему агенту — отказ, а не падение.
+
+- [ ] **Step 2: Убедиться, что тест падает.**
+
+- [ ] **Step 3: Реализовать** инструмент (описание: что закрывает, почему безопасно, что хвост экрана уйдёт в ответ), `renderCall` в стиле соседей.
+
+- [ ] **Step 4: Документация.** README: таблица инструментов + абзац в «Layout» про след `*.pane` и правило grace; roadmap: пункт закрыт, «кто conductor» и `pipeline_spawn` остаются.
+
+- [ ] **Step 5: `npm test` → PASS**, коммит `feat: pipeline_clean — закрыть панели-сироты по запросу`
