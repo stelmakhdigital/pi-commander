@@ -502,6 +502,8 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 	/** Abort обнаружен внутри тела цикла: уборка worktrees + сигнал — ровно один раз,
 	 *  иначе ранние return миновали хвост и worktrees/ветки утекали на диск. */
 	const stopAborted = (): void => {
+		// уборка ДО нотки — порядок верный: к моменту нотки слайсовые актёры уже сняты
+		// и не должны в ней числиться активными
 		cleanSlices();
 		// in-memory stage устарел (aborted пишет tool в свою копию состояния): нотка
 		// должна смотреть на этап «куда уходим», иначе «остановлено, а агент доламывает»
@@ -649,7 +651,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				setStage("done");
 				cleanSlices();
 				const n = note(task);
-				notify(`[commander] ${task.id}: PASS за ${task.round} раунд(ов).${v.notes ? ` Notes: ${v.notes}` : ""} История: ${task.dir}${n ? ` ${n}` : ""}`);
+				notify(`[commander] ${task.id}: PASS за ${task.round} раунд(ов).${v.notes ? ` Notes: ${v.notes}` : ""} История: ${task.dir}${n ? `. ${n}` : ""}`);
 				return;
 			}
 			if (v.verdict === "blocked") {

@@ -40,6 +40,9 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 		return []; // каталога артефактов нет — подагентов ещё не запускали
 	}
 	const rows: ActorRow[] = [];
+	// границы уборки: путь после resolve обязан остаться внутри каталога артефактов —
+	// unlink ниже первое деструктивное действие на этих путях
+	const artRoot = path.resolve(art) + path.sep;
 	for (const p of parents) {
 		if (!p.isDirectory()) continue;
 		const pdir = path.join(art, p.name);
@@ -53,6 +56,7 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 			// уборка трогает только наши файлы: соседние .jsonl (история сессий) живы всегда
 			if (!name.endsWith(".activity.json")) continue;
 			const fp = path.join(pdir, name);
+			if (!path.resolve(fp).startsWith(artRoot)) continue; // имя вывело за каталог — не трогаем
 			try {
 				if (fs.statSync(fp).mtimeMs < now - SNAPSHOT_TTL_MS) {
 					fs.unlinkSync(fp);
@@ -94,17 +98,24 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
 	let latest: string | null = null;
 	let mtime = -1;
+	let logNames: string[];
 	try {
-		for (const e of fs.readdirSync(sessionDir)) {
-			if (!e.endsWith(".jsonl")) continue;
-			const m = fs.statSync(path.join(sessionDir, e)).mtimeMs;
-			if (m > mtime) {
-				mtime = m;
-				latest = path.join(sessionDir, e);
-			}
-		}
+		logNames = fs.readdirSync(sessionDir);
 	} catch {
 		return null; // каталога сессий нет — агент ещё не писал лог
+	}
+	for (const e of logNames) {
+		if (!e.endsWith(".jsonl")) continue;
+		let m: number;
+		try {
+			m = fs.statSync(path.join(sessionDir, e)).mtimeMs; // гонка удаления файла стоит одной записи, не всего обзора
+		} catch {
+			continue;
+		}
+		if (m > mtime) {
+			mtime = m;
+			latest = path.join(sessionDir, e);
+		}
 	}
 	if (!latest) return null;
 	let tail = "";
