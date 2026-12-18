@@ -10,6 +10,7 @@ import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
+import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -488,6 +489,76 @@ assert.equal(
 assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
+// снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.
+// Без «молчит» в модуле — там только флаг stale.
+{
+const ad = fs.mkdtempSync(path.join(os.tmpdir(), "commander-act-"));
+const snap = (name: string, body: object, ageMs: number) => {
+	const p = path.join(ad, "artifacts", "parent1", `${name}.activity.json`);
+	fs.mkdirSync(path.dirname(p), { recursive: true });
+	fs.writeFileSync(p, JSON.stringify({ v: 1, childId: name, ts: NOW - ageMs, ...body }));
+	fs.utimesSync(p, new Date(NOW - ageMs), new Date(NOW - ageMs));
+	return p;
+};
+const NOW = 1_800_000_000_000;
+snap("repro-a1", { toolActive: true, toolName: "bash", agentActive: true }, 1_000);
+snap("tester-a2", { providerActive: true, agentActive: true }, 41_000);
+snap("scout-a3", { agentActive: false, turnActive: false }, 2_000);
+const dead = snap("old-a4", { toolActive: true, toolName: "read", agentActive: true }, 30 * 3_600_000);
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), "{не json");
+// mtime ~2 с от NOW: со «свежим» реальным mtime уборка сносит файл до JSON.parse, и ветка «битый JSON → continue» не исполняется
+fs.utimesSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), new Date(NOW - 2_000), new Date(NOW - 2_000));
+// ts=1e999 после JSON.parse — валидное number (Infinity): без проверки на конечность ageSec становится NaN
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), '{"v":1,"ts":1e999,"agentActive":true}');
+fs.utimesSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), new Date(NOW - 2_000), new Date(NOW - 2_000));
+fs.writeFileSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl"), "{}\n");
+const rows = subagentRows(ad, NOW);
+assert.deepEqual(
+	rows.map((r) => [r.who, r.doing, r.stale]),
+	[["repro-a1", "bash", false], ["scout-a3", "пауза", false], ["tester-a2", "ожидает модели", true]],
+);
+assert.ok(rows[0].ageSec === 1 && rows[2].ageSec === 41, "ageSec — целые секунды от переданного now");
+assert.ok(!fs.existsSync(dead), "снапшот старше SNAPSHOT_TTL_MS удалён");
+assert.ok(fs.existsSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl")), "уборка не трогает .jsonl");
+assert.deepEqual(subagentRows(path.join(ad, "нет-такого"), NOW), [], "нет каталога — пустой список, не исключение");
+
+// чем занят rpc-актёр (хвост session jsonl) и нотка о работе после терминального этапа
+const sd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sess-"));
+fs.writeFileSync(path.join(sd, "2026-12-17_s.jsonl"), [
+	JSON.stringify({ message: { content: [{ type: "toolCall", name: "read", arguments: { path: "a" } }] } }),
+	JSON.stringify({ message: { content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }] } }),
+	"хвост без переноса",
+].join("\n"));
+const last = lastToolFromSession(sd, NOW)!;
+assert.equal(last.doing, "bash", "rpc-актёр: последняя tool-строка jsonl");
+assert.equal(lastToolFromSession(path.join(sd, "нету"), NOW), null, "нет логов — null");
+
+// возраст — из timestamp ЗАПИСИ последнего toolCall, mtime файла только fallback.
+// Живой прогон давал ложь: toolCall 10 мин назад, финальный ответ тронул файл
+// секунду назад → «активен (0 с назад)» при полном бездельи.
+const sd2 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-sess-ts-"));
+const f2 = path.join(sd2, "2026-12-17_s.jsonl");
+fs.writeFileSync(f2, [
+	JSON.stringify({ type: "assistant", id: "1", parentId: null, timestamp: new Date(NOW - 600_000).toISOString(), message: { content: [{ type: "toolCall", name: "write", arguments: { path: "x" } }] } }),
+	JSON.stringify({ type: "assistant", id: "2", parentId: "1", timestamp: new Date(NOW - 1_000).toISOString(), message: { content: [{ type: "text", text: "готово" }] } }),
+].join("\n"));
+fs.utimesSync(f2, new Date(), new Date()); // файл тронут «сейчас» — mtime не в счёт
+const last2 = lastToolFromSession(sd2, NOW);
+assert.deepEqual(last2, { doing: "write", ageSec: 600 }, "возраст из метки записи, а не из свежего mtime файла");
+assert.equal(staleDoneNote("done", [{ who: "w1", doing: last2!.doing, ageSec: last2!.ageSec, stale: false, kind: "subagent" }]), null, "rpc-актёр молчит 10 мин — ложной нотки нет");
+
+const fresh: ActorRow = { who: "w1/repro", doing: "bash", ageSec: 7, stale: false, kind: "subagent" };
+const quiet: ActorRow = { who: "w1/tester", doing: "пауза", ageSec: 300, stale: true, kind: "subagent" };
+assert.match(staleDoneNote("done", [quiet, fresh]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/);
+assert.equal(staleDoneNote("done", [quiet]), null, "все молчат — нотки нет");
+for (const st of ["worker", "queued"]) assert.equal(staleDoneNote(st, [fresh]), null, `${st}: этап живой, нотки нет`);
+for (const st of ["done", "escalated", "aborted"]) assert.ok(staleDoneNote(st, [fresh]), `${st}: терминальный этап`);
+// « и ещё N» — только при N ≥ 2 лишних активных строк (первая — сама нотка)
+const fresh2: ActorRow = { who: "w1/tester", doing: "думает", ageSec: 2, stale: false, kind: "subagent" };
+assert.match(staleDoneNote("done", [fresh, fresh2]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/, "одна лишняя активная — без «и ещё»");
+assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) ?? "", /\) и ещё 2$/, "три активных — свёртка в « и ещё 2»");
+}
+
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди
 // до pass и эскалация при мёртвом агенте. Шов AgentPool — цель выноса scheduler.ts.
 {
@@ -617,6 +688,19 @@ assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline
 			if (a !== "worker" && a !== "planner" && a !== "judge" && b !== "worker" && b !== "planner" && b !== "judge") break;
 			await new Promise((r) => setTimeout(r, 100));
 		}
+	}
+
+	// шов AgentPool.activityNote: scheduler → runTask обязан донести хук до уведомления
+	// (rpc-ветка noteRows в index.ts через этот путь неисполнима в тестах без tmux —
+	// здесь его закрепляет фейковый пул). Агенты x*-волны уже свободны (T-q* терминальны).
+	{
+		mkTask("T-s5", { worker: "xw", planner: "xp", judge: "xj" });
+		const s5notes: string[] = [];
+		const s5pool: import("../scheduler.ts").AgentPool = { ...mkPool([], /T-s5/), activityNote: () => "⚠ после завершения активен: xw/r1 · bash (1 с назад)" };
+		tickQueue({ cwd: scwd, pool: s5pool, launched: new Set<string>(), notify: (m: string) => { s5notes.push(m); }, escalate: () => {} });
+		for (let k = 0; k < 100 && readState(scwd, "T-s5")?.stage !== "done"; k++) await new Promise((r) => setTimeout(r, 100));
+		assert.ok(s5notes.some((m) => m.includes("PASS") && m.includes("⚠ после завершения активен: xw/r1 · bash")),
+			"scheduler: activityNote из pool доходит до PASS-уведомления runTask");
 	}
 	fs.rmSync(scwd, { recursive: true });
 }

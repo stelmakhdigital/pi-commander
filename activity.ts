@@ -1,0 +1,171 @@
+/**
+ * Снапшоты подагентов: расширение subagents пишет на диск
+ * `<sessionDir>/artifacts/<parentId>/<slug>-<id>.activity.json`
+ * (`{v:1, childId, seq, ts, agentActive, turnActive, providerActive, toolActive, toolName?}`) —
+ * здесь единственное место, которое их читает. Модуль намеренно не импортирует
+ * state.ts (cycles) и не печатает: наружу отдаёт строки состояния и флаг `stale`,
+ * а что делать с устаревшими — решает вывод.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+/** Строка одного подагента для обзора (pipeline_status/pipeline_agents). */
+export type ActorRow = { who: string; doing: string; ageSec: number; stale: boolean; kind: "subagent" };
+
+/** Снапшот новее — живой; старше — подагент давно ничего не писал, строка устарела (`stale`). */
+export const SNAPSHOT_STALE_MS = 30_000;
+
+/** Снапшоты старше этого уже ничего не рассказывают — уборка снимает файлы. */
+export const SNAPSHOT_TTL_MS = 24 * 3_600_000;
+
+interface Snap {
+	v?: number;
+	ts?: number;
+	agentActive?: boolean;
+	turnActive?: boolean;
+	providerActive?: boolean;
+	toolActive?: boolean;
+	toolName?: string;
+}
+
+/** Строки по всем подагентам каталога сессий, отсортированные по `who`.
+ *  Возраст — от переданного `now` (не Date.now): тесты не плывут, часовой зоны нет.
+ *  Битый/чужой JSON пропускается молча — обзор не должен ронять pipeline_status. */
+export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT_STALE_MS): ActorRow[] {
+	const art = path.join(sessionDir, "artifacts");
+	let parents: fs.Dirent[];
+	try {
+		parents = fs.readdirSync(art, { withFileTypes: true });
+	} catch {
+		return []; // каталога артефактов нет — подагентов ещё не запускали
+	}
+	const rows: ActorRow[] = [];
+	// границы уборки: путь после resolve обязан остаться внутри каталога артефактов —
+	// unlink ниже первое деструктивное действие на этих путях
+	const artRoot = path.resolve(art) + path.sep;
+	for (const p of parents) {
+		if (!p.isDirectory()) continue;
+		const pdir = path.join(art, p.name);
+		let names: string[];
+		try {
+			names = fs.readdirSync(pdir);
+		} catch {
+			continue;
+		}
+		for (const name of names) {
+			// уборка трогает только наши файлы: соседние .jsonl (история сессий) живы всегда
+			if (!name.endsWith(".activity.json")) continue;
+			const fp = path.join(pdir, name);
+			if (!path.resolve(fp).startsWith(artRoot)) continue; // имя вывело за каталог — не трогаем
+			try {
+				if (fs.statSync(fp).mtimeMs < now - SNAPSHOT_TTL_MS) {
+					fs.unlinkSync(fp);
+					continue;
+				}
+			} catch {
+				continue;
+			}
+			let s: Snap;
+			try {
+				s = JSON.parse(fs.readFileSync(fp, "utf8")) as Snap;
+			} catch {
+				continue;
+			}
+			if (!s || typeof s !== "object" || s.v !== 1 || typeof s.ts !== "number" || !Number.isFinite(s.ts)) continue; // ts=1e999 парсится в Infinity — возраст стал бы NaN
+			const doing = s.toolActive && s.toolName ? s.toolName : s.providerActive ? "ожидает модели" : s.agentActive || s.turnActive ? "думает" : "пауза";
+			rows.push({
+				who: name.slice(0, -".activity.json".length),
+				doing,
+				ageSec: Math.max(0, Math.round((now - s.ts) / 1000)),
+				stale: now - s.ts > staleMs,
+				kind: "subagent",
+			});
+		}
+		// освободившийся от наших файлов каталог родителя добираем; непустой rmdir сам откажет
+		try {
+			if (fs.readdirSync(pdir).length === 0) fs.rmdirSync(pdir);
+		} catch {}
+	}
+	rows.sort((a, b) => (a.who < b.who ? -1 : a.who > b.who ? 1 : 0));
+	return rows;
+}
+
+/** Чем занят rpc-актёр: имя последнего tool-вызова в хвосте самого свежего `.jsonl` каталога
+ *  сессий (приём — как `sessionLoopDetect`, но нужен один вызов, а не окно). Возраст — от
+ *  ISO-`timestamp` ЗАПИСИ последнего toolCall (в session jsonl v3 метка есть у каждой записи);
+ *  любая допись (например, финальный ответ) двигает mtime файла, а не метку toolCall —
+ *  по нему возраст был бы враньём. `mtimeMs` файла — fallback, только если у записи метки нет. */
+export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
+	let latest: string | null = null;
+	let mtime = -1;
+	let logNames: string[];
+	try {
+		logNames = fs.readdirSync(sessionDir);
+	} catch {
+		return null; // каталога сессий нет — агент ещё не писал лог
+	}
+	for (const e of logNames) {
+		if (!e.endsWith(".jsonl")) continue;
+		let m: number;
+		try {
+			m = fs.statSync(path.join(sessionDir, e)).mtimeMs; // гонка удаления файла стоит одной записи, не всего обзора
+		} catch {
+			continue;
+		}
+		if (m > mtime) {
+			mtime = m;
+			latest = path.join(sessionDir, e);
+		}
+	}
+	if (!latest) return null;
+	let tail = "";
+	try {
+		const size = fs.statSync(latest).size;
+		const start = Math.max(0, size - maxBytes);
+		const fd = fs.openSync(latest, "r");
+		try {
+			const buf = Buffer.alloc(size - start);
+			fs.readSync(fd, buf, 0, buf.length, start);
+			tail = buf.toString("utf8");
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return null;
+	}
+	let doing: string | null = null;
+	let recTs: number | null = null; // метка последней toolCall-записи; null — метки нет, fallback на mtime
+	for (const line of tail.split("\n")) {
+		if (!line.includes('"toolCall"')) continue;
+		try {
+			const rec = JSON.parse(line) as { timestamp?: unknown; message?: { content?: unknown } };
+			const content = rec.message?.content;
+			if (!Array.isArray(content)) continue;
+			for (const c of content as Array<{ type?: string; name?: string }>) {
+				if (c?.type !== "toolCall" || !c.name) continue;
+				doing = c.name; // короткое имя инструмента (спек: «bash», не команда целиком)
+				const t = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : NaN;
+				recTs = Number.isFinite(t) ? t : null;
+			}
+		} catch {
+			// хвост мог начаться с середины записи или оборваться посреди неё — предыдущий вызов уже учтён
+		}
+	}
+	if (!doing) return null;
+	return { doing, ageSec: Math.max(0, Math.round((now - (recTs ?? mtime)) / 1000)) };
+}
+
+/** Терминальные этапы (`state.ts:60`): человек ждёт тишины, а агент может доламывать. */
+const TERMINAL_STAGES = new Set(["done", "escalated", "aborted"]);
+
+/** «Задача завершена, а кто-то активен»: одна предупреждающая строка (или null).
+ *  Берётся первая по сортировке непросроченная строка; остальные — « и ещё N» при N ≥ 2. */
+export function staleDoneNote(stage: string, rows: ActorRow[], staleMs = SNAPSHOT_STALE_MS): string | null {
+	if (!TERMINAL_STAGES.has(stage)) return null;
+	const active = rows.filter((r) => r.ageSec * 1000 < staleMs);
+	if (active.length === 0) return null;
+	active.sort((a, b) => (a.who < b.who ? -1 : a.who > b.who ? 1 : 0));
+	const r = active[0];
+	const rest = active.length - 1;
+	return `⚠ после завершения активен: ${r.who} · ${r.doing} (${r.ageSec} с назад)` + (rest >= 2 ? ` и ещё ${rest}` : "");
+}

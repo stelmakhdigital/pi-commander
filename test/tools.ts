@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { saveRegistry, loadRegistry } from "../registry.ts";
-import { readState, type TaskState } from "../state.ts";
+import { panelSessionDir, readState, type TaskState } from "../state.ts";
 
 const { default: commander } = await import("../index.ts");
 const tools = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
@@ -43,6 +43,7 @@ assert.ok(status.includes("T-a: stage=worker") && status.includes("мин в э�
 assert.ok(status.includes("round 1: revise (1 issues)"), "status: история вердиктов");
 assert.ok(status.includes("T-q") && status.includes("ждёт: w1: T-a"), "status: очередь видит, какого агента ждёт");
 
+await out("pipeline_agents", {}); // первая «мёртвая» проба — её держит пробка шапки (ниже отдельный тест на неё)
 const reg = await out("pipeline_agents", {});
 assert.ok(reg.includes("w1 — worker, tmux %nope") && reg.includes("МЁРТВ"), "agents: реестр с живостью");
 assert.ok(reg.includes("занят: T-a"), "agents: занятость в задаче");
@@ -113,6 +114,88 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	assert.ok(r3.includes("удалён: d3"), "remove dead=true: мёртвая панель удалена");
 	assert.ok(r3.includes("не тронуты") && r3.includes("r3"), "remove dead=true: спящий rpc назван нетронутым");
 	assert.ok(loadRegistry(cwd3).agents.some((a) => a.name === "r3"), "remove dead=true: запись спящего rpc цела");
+}
+
+// Живой обзор агентов и подагентов (строки активности в pipeline_status/pipeline_agents).
+// Свой реестр и cwd: общий трогать нельзя — ассерты dormantRpc и «занят» считают его.
+{
+	const tools4 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commander({ registerTool: (t: { name: string }) => tools4.set(t.name, t as never), on: () => {} } as never);
+	const cwd4 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-activity-"));
+	const out4 = async (name: string, p: object) => (await tools4.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd4 })).content[0].text;
+	saveRegistry(cwd4, { agents: [{ name: "w1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
+	// задача на терминальном этапе done с одним актёром w1 — на нём же проверяется нотка
+	{
+		const dir = path.join(cwd4, ".pi", "pipeline", "T-done");
+		fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+		const at = new Date(Date.now() - 120_000).toISOString();
+		const t: TaskState = {
+			id: "T-done", dir, base_head: null, cwd: cwd4, round: 1, stage: "done", max_rounds: 3,
+			history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at,
+		};
+		fs.writeFileSync(path.join(dir, "spec.md"), "# s\n## Критерии приёмки\n- x\n");
+		fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(t));
+	}
+	// снапшот подагента w1 (их пишет расширение subagents) в каталог сессий панели
+	const snap4 = (name: string, body: object, ageMs: number) => {
+		const p = path.join(panelSessionDir(cwd4, "w1"), "artifacts", "p1", `${name}.activity.json`);
+		fs.mkdirSync(path.dirname(p), { recursive: true });
+		fs.writeFileSync(p, JSON.stringify({ v: 1, childId: name, ts: Date.now() - ageMs, ...body }));
+		return p;
+	};
+	snap4("repro-x", { toolActive: true, toolName: "bash", agentActive: true }, 3000);
+
+	const s = await out4("pipeline_status", { id: "T-done" });
+	assert.match(s, /w1\/repro-x · bash/, "статус: подагент актёра виден");
+	assert.match(s, /⚠ после завершения активен: w1\/repro-x · bash/, "статус: done + свежий подагент заметен");
+	const ag = await out4("pipeline_agents", {});
+	assert.match(ag, /w1\/repro-x · bash/, "agents: подагент виден вне привязки к задаче");
+	assert.ok(!ag.includes("Экран"), "agents: экран tmux-актёра не снимается (инструмент дёргают часто)");
+	assert.match(ag, /w1 · мёртв/, "agents: у tmux-актёра doing из paneState, без capture-pane");
+	snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
+	const ag2 = await out4("pipeline_agents", {});
+	assert.match(ag2, /w1\/quiet-y · думает · 70 с назад · снапшот молчит/, "просроченный снапшот помечен словами спека");
+	// регистрация без kind: без pane идём в split (плитка в окне conductor'а), явный tmux — как раньше.
+	// Вне tmux обе ветки различимы по тексту ошибки; в реестр ни одна не попадает (отказ до записи).
+	// TMUX_PANE счищаем явно: прогон из-под tmux иначе реально разрезал бы панель сплита.
+	const savedTmuxPane = process.env.TMUX_PANE;
+	delete process.env.TMUX_PANE;
+	const r = await out4("pipeline_register", { name: "w-split", role: "worker" });
+	assert.match(r, /TMUX_PANE/, "без pane идём в split (подсказка про $TMUX_PANE), а не «нужен pane»");
+	assert.ok(!r.includes("Для kind=tmux нужен pane"), "старая ошибка доступна только явному kind=tmux");
+	const r2 = await out4("pipeline_register", { name: "w-manual", role: "worker", kind: "tmux" });
+	assert.match(r2, /Для kind=tmux нужен pane/, "kind=tmux без pane — как раньше");
+	if (savedTmuxPane !== undefined) process.env.TMUX_PANE = savedTmuxPane;
+}
+
+// Пробка шапки pipeline_agents: панель открыта, но pi на ней ещё не поднялся
+// (cmd=zsh) — первая проба не вправе давать «МЁРТВ», иначе модель, прочитавшая это
+// в первую секунду после pipeline_register, дёрнет pipeline_remove dead=true и сотрёт
+// запись живой панели. Фейковый tmux на PATH отвечает стабильно («панель жива, в ней
+// оболочка») — разницу между вызовами делает счётчик подряд идущих мёртвых проб,
+// второго снятие панели (list-panes) по-прежнему нет.
+{
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "commander-faketmux-"));
+	const fake = path.join(bin, "tmux");
+	fs.writeFileSync(fake, '#!/bin/sh\necho "0 zsh"\n');
+	fs.chmodSync(fake, 0o755);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${bin}:${savedPath}`;
+	try {
+		const tools5 = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+		commander({ registerTool: (t: { name: string }) => tools5.set(t.name, t as never), on: () => {} } as never);
+		const cwd5 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-plug-"));
+		const out5 = async (name: string, p: object) => (await tools5.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd5 })).content[0].text;
+		saveRegistry(cwd5, { agents: [{ name: "s5", role: "worker", surface: { kind: "tmux", target: "%s5" } }] });
+		const first = await out5("pipeline_agents", {});
+		assert.ok(first.includes("s5 — worker, tmux %s5 ✓") && !first.includes("МЁРТВ"),
+			"пробка шапки: первая проба с оболочкой — не «МЁРТВ» (одиночное показание ещё жив)");
+		const second = await out5("pipeline_agents", {});
+		assert.ok(second.includes("s5 — worker, tmux %s5 ✗ МЁРТВ"),
+			"пробка шапки: вторая подряд проба с оболочкой — «МЁРТВ»");
+	} finally {
+		process.env.PATH = savedPath;
+	}
 }
 
 console.log("tools: OK");

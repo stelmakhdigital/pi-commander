@@ -207,4 +207,120 @@ await runTask(t7, {
 assert.equal(t7.stage, "escalated", `T-jerr stage=${t7.stage}`);
 assert.ok((t7.notes ?? "").includes("429") && !(t7.notes ?? "").includes("агент умер"), "T-jerr: судья с отказом транспорта — ошибка агента, не «не выдал вердикт (агент умер)»");
 console.log("e2e judge agent-error: OK");
+// Нотка об активности в уведомлении о завершении: хук activityNote отвечает на
+// «задача в done, а под капотом кто-то доламывает» (подагенты/.rpc-логи — за скоупом хука).
+// PASS-уведомление несёт нотку; null — нет ⚠; исключение из хука не валит этап.
+const passSendTo = (dir: string) => (a: Agent, line: string) => {
+	const rd = path.join(dir, line.match(/round-\d+/)![0]);
+	fs.mkdirSync(rd, { recursive: true });
+	if (a.role === "worker") {
+		fs.writeFileSync(path.join(rd, "worker-report.md"), "# r\n## Статус: done\n");
+		fs.writeFileSync(path.join(rd, "done-worker"), "");
+	} else if (a.role === "planner") {
+		fs.writeFileSync(path.join(rd, "planner-decision.md"), "# r\n");
+		fs.writeFileSync(path.join(rd, "done-planner"), "");
+	} else {
+		fs.writeFileSync(path.join(rd, "judge-verdict.json"), JSON.stringify({ verdict: "pass", issues: [] }));
+		fs.writeFileSync(path.join(rd, "done-judge"), "");
+	}
+};
+const noteAgents: Agent[] = [
+	{ name: "w", role: "worker", surface: { kind: "rpc" } },
+	{ name: "p", role: "planner", surface: { kind: "rpc" } },
+	{ name: "j", role: "judge", surface: { kind: "rpc" } },
+];
+
+const dir8 = path.join(cwd, "T-note");
+fs.mkdirSync(path.join(dir8, "round-1"), { recursive: true });
+const t8: TaskState = { id: "T-note", dir: dir8, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w", planner: "p", judge: "j" }, started_at: "" };
+const n8: string[] = [];
+await runTask(t8, {
+	agents: noteAgents,
+	sendTo: passSendTo(dir8),
+	alive: () => true,
+	notify: (t) => n8.push(t),
+	activityNote: () => "⚠ после завершения активен: w/repro · bash (7 с назад)",
+});
+assert.equal(t8.stage, "done", `T-note stage=${t8.stage}`);
+assert.ok(n8.some((t) => t.includes("PASS") && t.includes("⚠ после завершения активен: w/repro · bash")),
+	"PASS-уведомление несёт нотку о том, что агент ещё работает");
+console.log("e2e activity note in PASS: OK");
+
+// второй сценарий: хук молчит (null) — в PASS-строке нет ⚠
+const dir9 = path.join(cwd, "T-quiet");
+fs.mkdirSync(path.join(dir9, "round-1"), { recursive: true });
+const t9: TaskState = { id: "T-quiet", dir: dir9, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w", planner: "p", judge: "j" }, started_at: "" };
+const n9: string[] = [];
+await runTask(t9, {
+	agents: noteAgents,
+	sendTo: passSendTo(dir9),
+	alive: () => true,
+	notify: (t) => n9.push(t),
+	activityNote: () => null,
+});
+assert.ok(n9.some((t) => t.includes("PASS")), "T-quiet: PASS пришёл");
+assert.ok(!n9.some((t) => t.includes("⚠")), "T-quiet: все молчат — в уведомлении нет ⚠");
+console.log("e2e quiet note: OK");
+
+// исключение из хука не имеет права валить этап: эскалация уходит без нотки, stage честный
+const dir10 = path.join(cwd, "T-note-throw");
+fs.mkdirSync(path.join(dir10, "round-1"), { recursive: true });
+const t10: TaskState = { id: "T-note-throw", dir: dir10, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n10: string[] = [];
+await runTask(t10, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	sendTo: () => {},
+	alive: () => false, // панель/процесс умерли до начала этапа — немедленная эскалация
+	notify: (t) => n10.push(t),
+	activityNote: () => { throw new Error("хук упал"); },
+});
+assert.equal(t10.stage, "escalated", `T-note-throw stage=${t10.stage}`);
+assert.ok(n10.some((t) => t.includes("ESCALATION")), "T-note-throw: исключение хука не сорвало уведомление об эскалации");
+assert.ok(!n10.some((t) => t.includes("⚠") || t.includes("хук упал")), "T-note-throw: упавшая нотка не протекла в уведомление");
+console.log("e2e throwing note: OK");
+
+// позитивная эскалационная нотка: актёр умер, но под ним кто-то доламывает — ESCALATION
+// обязан нести «⚠ после завершения активен» (ветка escalate() с непустой ноткой более нигде не утверждена)
+const dir10p = path.join(cwd, "T-esc-note");
+fs.mkdirSync(path.join(dir10p, "round-1"), { recursive: true });
+const t10p: TaskState = { id: "T-esc-note", dir: dir10p, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n10p: string[] = [];
+await runTask(t10p, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	sendTo: () => {},
+	alive: () => false, // актёр мёртв — немедленная эскалация; подагент при этом жив
+	notify: (t) => n10p.push(t),
+	activityNote: () => "⚠ после завершения активен: w/repro · bash (5 с назад)",
+});
+assert.equal(t10p.stage, "escalated", `T-esc-note stage=${t10p.stage}`);
+assert.ok(n10p.some((t) => t.includes("ESCALATION") && t.includes("⚠ после завершения активен: w/repro · bash")),
+	"ESCALATION-уведомление несёт нотку: актёр сдох, а подагент доламывает");
+// разделитель: нотка — отдельное предложение после «Состояние: <путь>» (как в PASS), а не прилеплена к пути
+assert.ok(n10p.some((t) => /state\.json\. ⚠ после завершения активен/.test(t)),
+	"ESCALATION: нотка отделена от «Состояние: <путь>» точкой с пробелом");
+console.log("e2e escalation note: OK");
+
+// abort: in-memory stage у runTask устарел (aborted пишет tool в свою копию) —
+// нотка должна смотреть на «aborted», иначе «остановлено, а агент доламывает» останется без предупреждения
+const dir11 = path.join(cwd, "T-abort-note");
+fs.mkdirSync(path.join(dir11, "round-1"), { recursive: true });
+fs.writeFileSync(path.join(dir11, ".abort"), ""); // abort до первого полла — раннер выходит сразу
+const t11: TaskState = { id: "T-abort-note", dir: dir11, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
+const n11: string[] = [];
+let seenStage11 = "";
+await runTask(t11, {
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	sendTo: () => {},
+	alive: () => true,
+	notify: (t) => n11.push(t),
+	activityNote: (t) => {
+		seenStage11 = t.stage;
+		return "⚠ после завершения активен: w/repro · bash (3 с назад)";
+	},
+});
+assert.ok(n11.some((t) => t.includes("aborted") && t.includes("⚠ после завершения активен: w/repro · bash")),
+	"aborted-уведомление несёт нотку — человек явно ждёт «остановлено», а агент доламывает");
+assert.equal(seenStage11, "aborted", "хук получил терминальный этап, а не устаревший in-memory stage");
+console.log("e2e abort note: OK");
+
 console.log("e2e: OK (" + sent.length + " сообщений, " + task.history.map((h) => h.verdict).join("→") + ")");

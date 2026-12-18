@@ -30,6 +30,9 @@ export interface AgentPool {
 	agentError?(a: Agent): string | null;
 	/** хвост экрана агента (tmux: capture-pane); rpc / панель не снялась — null */
 	paneTail?(a: Agent): string | null;
+	/** нотка «задача завершена, а кто-то активен» для уведомлений о завершении
+	 *  (LoopDeps.activityNote); проводится из index.ts, здесь — только шов */
+	activityNote?(t: TaskState): string | null;
 }
 
 export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: string; planner?: string; judge?: string }): { agents: Agent[]; problems: string[] } {
@@ -100,6 +103,7 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 		killAgent: (a) => pool.killAgent(a),
 		agentError: (a) => pool.agentError?.(a) ?? null,
 		paneTail: (a) => pool.paneTail?.(a) ?? null,
+		activityNote: (t) => pool.activityNote?.(t) ?? null,
 	};
 }
 

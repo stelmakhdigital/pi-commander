@@ -357,6 +357,12 @@ export interface LoopDeps {
 	 *  эскалациям runTask в том же формате, что у watchdog: «панель умерла» без экрана —
 	 *  пользователь идёт смотреть панель руками. */
 	paneTail?: (a: Agent) => string | null;
+	/** Нотка «задача завершена, а кто-то активен» для терминальных уведомлений
+	 *  (PASS/ESCALATION/aborted); null — все молчат, нотки нет. Строит её index.ts из
+	 *  снапшотов подагентов и логов rpc-агентов: основной tmux-worker в нотку не попадает —
+	 *  хвост его экрана без отметки времени, возраст неоткуда. state.ts не импортирует
+	 *  activity.ts — только этот хук. */
+	activityNote?: (task: TaskState) => string | null;
 }
 
 /**
@@ -443,6 +449,16 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		task.stage_started_at = new Date().toISOString();
 		saveState(task);
 	};
+	/** Нотка «после завершения активен» для терминальных уведомлений; пустая строка —
+	 *  все молчат. Исключение из хука не имеет права валить этап: уведомление без
+	 *  нотки лучше несостоявшейся эскалации. */
+	const note = (t: TaskState): string => {
+		try {
+			return deps.activityNote?.(t) ?? "";
+		} catch {
+			return "";
+		}
+	};
 	const escalate = (reason: string, actor?: Agent) => {
 		task.stage = "escalated";
 		task.notes = reason;
@@ -450,7 +466,10 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		// хвост экрана tmux-актёра — тот же формат, что у watchdog'а: видно, чем закончился
 		// агент, не заглядывая в панель; пустой (экрана нет / не снялся) пропускаем
 		const f = actor ? formatPaneTail(deps.paneTail?.(actor) ?? "") : "";
-		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}${f ? ` Экран ${actor!.name}: ${f}.` : ""}`);
+		const n = note(task);
+		// нотка — отдельное предложение: после «Состояние: <путь>» через «. » (как в PASS),
+		// после хвоста экрана — он сам заканчивается точкой — через пробел
+		notify(`[commander] ${task.id}: ESCALATION — ${reason}. Состояние: ${path.join(task.dir, "state.json")}${f ? ` Экран ${actor!.name}: ${f}.` : ""}${n ? `${f ? " " : ". "}${n}` : ""}`);
 	};
 	/** Watchdog уже уведомил — runTask молча останавливается (двойной notify не нужен). */
 	const checkEsc = (): boolean => {
@@ -485,8 +504,14 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 	/** Abort обнаружен внутри тела цикла: уборка worktrees + сигнал — ровно один раз,
 	 *  иначе ранние return миновали хвост и worktrees/ветки утекали на диск. */
 	const stopAborted = (): void => {
+		// уборка ДО нотки — порядок верный: к моменту нотки слайсовые актёры уже сняты
+		// и не должны в ней числиться активными
 		cleanSlices();
-		notify(`[commander] ${task.id}: aborted (остановлен пользователем).`);
+		// in-memory stage устарел (aborted пишет tool в свою копию состояния): нотка
+		// должна смотреть на этап «куда уходим», иначе «остановлено, а агент доламывает»
+		// останется без предупреждения
+		const n = note({ ...task, stage: "aborted" });
+		notify(`[commander] ${task.id}: aborted (остановлен пользователем).${n ? ` ${n}` : ""}`);
 	};
 
 	const sendStage = (agent: Agent, rd: string, briefName: string, content: string) => {
@@ -627,7 +652,8 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 			if (v.verdict === "pass") {
 				setStage("done");
 				cleanSlices();
-				notify(`[commander] ${task.id}: PASS за ${task.round} раунд(ов).${v.notes ? ` Notes: ${v.notes}` : ""} История: ${task.dir}`);
+				const n = note(task);
+				notify(`[commander] ${task.id}: PASS за ${task.round} раунд(ов).${v.notes ? ` Notes: ${v.notes}` : ""} История: ${task.dir}${n ? `. ${n}` : ""}`);
 				return;
 			}
 			if (v.verdict === "blocked") {

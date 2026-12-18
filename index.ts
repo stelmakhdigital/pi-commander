@@ -31,7 +31,8 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
+import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
@@ -169,6 +170,11 @@ export default function commander(pi: ExtensionAPI) {
 		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
 		// хвост экрана — эскалациям runTask (формат как у watchdog); у rpc-агента экрана нет
 		paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
+		// нотка в уведомления о завершении (PASS/ESCALATION/aborted): подагенты по снапшотам
+		// и rpc-актёры по логам; tmux-актёр в noteRows не читается вовсе — ноль tmux-вызовов,
+		// включая paneState/list-panes. Про основной tmux-worker нотка молчит: хвост экрана
+		// без отметки времени, возраст неоткуда
+		activityNote: (t) => staleDoneNote(t.stage, noteRows(t.cwd, t, Date.now())),
 	};
 
 	const launched = new Set<string>();
@@ -222,6 +228,113 @@ export default function commander(pi: ExtensionAPI) {
 		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
 	}, WD.tickMs);
 	wdTimer.unref();
+
+	/** Снимок состояния панели; панели нет / tmux упал — для обзора это мёртвая панель. */
+	const tmuxSnap = (target: string): { dead: boolean; cmd: string } => {
+		try {
+			return paneState(target);
+		} catch {
+			return { dead: true, cmd: "" };
+		}
+	};
+
+	/** Пробка шапки pipeline_agents: счётчик подряд идущих мёртвых проб по target (та же
+	 *  дисциплина, что у debouncedAlive, но на уже снятом снимке — второго list-panes нет).
+	 *  Одиночное «мёртв» (оболочка-враппер на старте панели, tmux на секунду не ответил) —
+	 *  ещё не смерть: «✗ МЁРТВ» только со второй подряд пробы, иначе модель в первую
+	 *  секунду после pipeline_register дёрнет pipeline_remove dead=true на живой панели.
+	 *  Живая проба сбрасывает счётчик. Без пробки остаются сырые выборки:
+	 *  pipeline_register и pipeline_remove dead=true (см. README, «Мёртвый агент»). */
+	const agentsDeadStreak = new Map<string, number>();
+	const probedSnap = (target: string, snap: { dead: boolean; cmd: string }): boolean => {
+		if (paneLooksAlive(snap.dead, snap.cmd)) {
+			agentsDeadStreak.delete(target);
+			return true;
+		}
+		const streak = (agentsDeadStreak.get(target) ?? 0) + 1;
+		agentsDeadStreak.set(target, streak);
+		return streak < 2;
+	};
+
+	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
+	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
+	 *  по запросу человека) снимает экран tmux-панели (capture-pane); withTail=false —
+	 *  capture-pane нет: состояние панели берётся из переданного `pane` (уже снятый
+	 *  вызывающим код снимок — иначе на актёра приходилось два `list-panes`), без `pane`
+	 *  снимает сама одним `list-panes`. Мёртвый/спящий актёр не бросает: нет экрана/логов —
+	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
+	 *  Пригодился Task 5: LoopDeps.activityNote собирает нотку уведомлений через noteRows. */
+	const agentRows = (cwd: string, a: Agent, now: number, withTail = true, pane?: { dead: boolean; cmd: string } | null): ActorRow[] => {
+		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
+		let doing: string;
+		let ageSec = 0;
+		if (a.surface.kind === "tmux") {
+			if (withTail) {
+				// первая непустая строка хвоста экрана; упавший capturePane даёт "" — та же строка, что и пустая панель
+				doing = formatPaneTail(capturePane(a.surface.target)).split(" | ")[0] || "экран не снялся";
+			} else {
+				// панель вторым разом не читаем: состояние — уже снятый вызывающим код снимок
+				// (pipeline_agents зовёт paneState строкой выше), без него — один list-panes здесь
+				const s = pane ?? tmuxSnap(a.surface.target);
+				doing = !s.dead ? (paneLooksAlive(false, s.cmd) ? "жив" : "оболочка") : "мёртв";
+			}
+		} else {
+			const tool = lastToolFromSession(sessionDir, now); // спящий rpc / нет логов — null
+			doing = tool?.doing ?? "нет данных";
+			ageSec = tool?.ageSec ?? 0;
+		}
+		// кто подагента — «w1/repro»: в снапшоте только slug-id, префикс актёра навешиваем здесь
+		return [
+			{ who: a.name, doing, ageSec, stale: false, kind: "subagent" }, // kind один на всех — тип модуля
+			...subagentRows(sessionDir, now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })),
+		];
+	};
+
+	/** Единый формат строки активности: модуль отдаёт голое `doing` без декора,
+	 *  возраст и «снапшот молчит» — ответственность вывода. */
+	const activityLine = (r: ActorRow): string =>
+		`${r.who} · ${r.doing}${r.ageSec > 0 ? ` · ${r.ageSec} с назад` : ""}${r.stale ? " · снапшот молчит" : ""}`;
+
+	/** Блок под строкой агента/этапа: сам актёр — двумя пробелами, подагенты — шестью и «⌄ ». */
+	const activityBlock = (rows: ActorRow[]): string[] => [
+		`  ${activityLine(rows[0])}`,
+		...rows.slice(1).map((r) => `      ⌄ ${activityLine(r)}`),
+	];
+
+	/** Строки для нотки «после завершения активен»: подагенты (возраст есть всегда) и
+	 *  rpc-актёр, если у него есть лог. Собственную строку tmux-актёра не вычисляем
+	 *  вообще: в нотке tmux-актёр не участвует (хвост экрана без отметки времени) —
+	 *  отсюда ноль tmux-вызовов и у хука.
+	 *  Если rows переданы (показания, которые pipeline_status уже напечатал) — только
+	 *  фильтруем их: второй читки лога/снапшотов нет, показаний на вызов ровно одни. */
+	const noteRows = (cwd: string, t: TaskState, now: number, rows?: ActorRow[]): ActorRow[] => {
+		const actorNames = [...new Set(Object.values(t.agents ?? {}))];
+		if (rows) {
+			const kind = new Map<string, Agent["surface"]["kind"]>();
+			for (const name of actorNames) {
+				const a = regAgent(cwd, name);
+				if (a) kind.set(a.name, a.surface.kind);
+			}
+			return rows.filter((r) => {
+				const k = kind.get(r.who); // кто в списке актёров — тот актёр, остальные — подагенты
+				return k === undefined || (k === "rpc" && r.doing !== "нет данных");
+			});
+		}
+		const out: ActorRow[] = [];
+		for (const name of actorNames) {
+			const a = regAgent(cwd, name);
+			if (!a) continue;
+			if (a.surface.kind === "tmux") {
+				// только его подагенты — их каталог читается с диска, без tmux
+				out.push(...subagentRows(panelSessionDir(cwd, a.name), now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })));
+				continue;
+			}
+			const rs = agentRows(cwd, a, now, false); // rpc: лог сессий + снапшоты, без tmux
+			if (rs[0].doing !== "нет данных") out.push(rs[0]);
+			out.push(...rs.slice(1));
+		}
+		return out;
+	};
 
 	/** По докам pi (extensions.md) ресурсы сессии обязаны закрываться в
 	 *  session_shutdown: после /new, /resume, /reload создаётся новый инстанс,
@@ -368,6 +481,19 @@ export default function commander(pi: ExtensionAPI) {
 				const startedAt = active && t.stage_started_at ? Date.parse(t.stage_started_at) : NaN;
 				const age = Number.isFinite(startedAt) ? ` (${Math.max(0, Math.round((Date.now() - startedAt) / 60000))} мин в этапе)` : "";
 				const lines = [`${t.id}: stage=${t.stage} round=${t.round}/${t.max_rounds}${age}${t.agents ? ` [${Object.values(t.agents).join(", ")}]` : ""}`];
+				// «кто чем занят прямо сейчас»: актёры задачи и их подагенты; экран tmux
+				// снимается только здесь — этот инструмент дёргает человек, а не тики.
+				// Нотка фильтрует эти же напечатанные строки: показаний на вызов ровно одни
+				const printed: ActorRow[] = [];
+				for (const name of [...new Set(Object.values(t.agents ?? {}))]) {
+					const a = regAgent(cwd, name);
+					if (!a) continue;
+					const rows = agentRows(cwd, a, Date.now());
+					lines.push(...activityBlock(rows));
+					printed.push(...rows);
+				}
+				const actNote = staleDoneNote(t.stage, noteRows(cwd, t, Date.now(), printed));
+				if (actNote) lines.push(actNote);
 				if (t.notes) lines.push(`notes: ${t.notes}`);
 				for (const h of t.history) lines.push(`round ${h.round}: ${h.verdict}${h.issues.length ? ` (${h.issues.length} issues)` : ""}${h.notes ? ` — ${h.notes}` : ""}`);
 				for (const e of fs.existsSync(t.dir) ? fs.readdirSync(t.dir, { withFileTypes: true }) : []) {
@@ -406,11 +532,11 @@ export default function commander(pi: ExtensionAPI) {
 		name: "pipeline_register",
 		label: "pipeline_register",
 		description:
-			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux (default): существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
+			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux: существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). По умолчанию без pane — tmux-split (видимая плитка), с pane — tmux. yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
 		parameters: Type.Object({
 			name: Type.String({ description: "Имя агента" }),
 			role: Type.String({ description: "Роль: worker | planner | judge" }),
-			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux; tmux-auto = отдельное окно, tmux-split = плитка в окне conductor'а" })),
+			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux, если дан pane, иначе tmux-split (плитка в окне conductor'а — агенты и их подагенты видны); tmux-auto = отдельное окно" })),
 			pane: Type.Optional(Type.String({ description: "tmux-панель, например %12" })),
 			model: Type.Optional(Type.String({ description: "модель (kind=rpc)" })),
 			cwd: Type.Optional(Type.String({ description: "рабочий каталог (kind=rpc; default: каталог проекта)" })),
@@ -420,7 +546,7 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const role = p.role as Role;
 			if (!ROLES.includes(role)) return text(`Неизвестная роль «${p.role}». Допустимо: ${ROLES.join(", ")}.`);
-			const kind = p.kind ?? "tmux";
+			const kind = p.kind ?? (p.pane ? "tmux" : "tmux-split");
 			let surface: Agent["surface"];
 			// bootstrap-строка одна на все kind (раньше была продублирована в двух местах)
 			const proto = ensureProtocol(cwd);
@@ -481,10 +607,20 @@ export default function commander(pi: ExtensionAPI) {
 			if (!reg.agents.length) return text("Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]");
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
-			const lines = reg.agents.map((a) => {
-				const ok = alive(a);
+			const lines = reg.agents.flatMap((a) => {
+				// одно снятие list-panes на актёра: снимок питает и шапку, и строку активности
+				// (раньше agentRows(..., false) звала paneState вторым разом). Шапка — через
+				// пробку probedSnap на этом же снимке (без второго вызова tmux): «✗ МЁРТВ»
+				// только после двух подряд мёртвых проб, как обещано в README
+				const target = a.surface.kind === "tmux" ? a.surface.target : "";
+				const snap = target ? tmuxSnap(target) : null;
+				const ok = snap ? probedSnap(target, snap) : alive(a);
 				const b = busy.get(a.name);
-				return `${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`;
+				return [
+					`${a.name} — ${a.role}, ${surfaceStr(a)} ${ok ? "✓" : "✗ МЁРТВ"}${b ? ` (занят: ${b})` : ""}`,
+					// подагенты видны вне привязки к задаче; экран не снимаем — инструмент дёргают часто
+					...activityBlock(agentRows(cwd, a, Date.now(), false, snap)),
+				];
 			});
 			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");
