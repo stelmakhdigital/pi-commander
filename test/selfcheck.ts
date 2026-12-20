@@ -807,6 +807,23 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert.deepEqual(gC.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: нет каталога — берём без броска");
 	assert.ok(fs.existsSync(conductorLockFile(projC)), "conductor: лок создан в несуществующем каталоге");
 
+	// атомарная запись: после tryHold в каталоге локи не остаётся tmp-файлов,
+	// а читатель сразу видит полный объект (никогда не пустой файл посреди truncate)
+	{
+		const pAt = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gAt = conductorGate({ root: pAt, pid: 555, now: () => T, pidAlive: () => true });
+		gAt.tryHold();
+		assert.deepEqual(conductorOwner(pAt), { pid: 555, at: new Date(T).toISOString() }, "conductor: сразу после создания лок — полный объект");
+		gAt.tryHold(); // обновление сердца — тот же атомарный путь
+		const after = conductorOwner(pAt);
+		assert.equal(typeof after?.pid, "number", "conductor: после обновления сердца pid — число");
+		assert.equal(Number.isNaN(Date.parse(after?.at ?? "x")), false, "conductor: сердце после обновления парсится");
+		for (const f of fs.readdirSync(path.join(pAt, ".pi", "pipeline"))) {
+			assert.ok(!f.includes(".tmp"), `conductor: после tryHold в каталоге локи не остаётся tmp (${f})`);
+		}
+		fs.rmSync(pAt, { recursive: true });
+	}
+
 	// гонка двух воришек: проигравший сверяется после записи и становится наблюдателем.
 	// now() впрыскивает чужой лок в окно между нашим unlink и эксклюзивным созданием.
 	const projD = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));

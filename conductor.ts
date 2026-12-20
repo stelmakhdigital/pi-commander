@@ -38,6 +38,28 @@ const readLock = (file: string): { pid?: unknown; at?: unknown } | null => {
 	}
 };
 
+// Атомарная запись локи: writeFileSync = truncate + запись, конкурентный читатель
+// в этом окне видит пустой файл и выбивает живого владельца как мёртвого. tmp в том
+// же каталоге: rename переставляет целиком, link создаёт сразу с полным содержимым.
+const writeLockAtomic = (file: string, payload: { pid: number; at: string }, mode: "create" | "replace"): boolean => {
+	const tmp = `${file}.tmp.${payload.pid}`;
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(tmp, JSON.stringify(payload));
+		if (mode === "create") fs.linkSync(tmp, file); // EEXIST = «кто-то успел раньше»
+		else fs.renameSync(tmp, file);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		try {
+			fs.unlinkSync(tmp);
+		} catch {
+			// tmp уже съеден rename или не создан — не наш провал
+		}
+	}
+};
+
 // ESRCH — процесс мёртв; EPERM — чужой процесс, т.е. жив
 const pidAliveDefault = (pid: number): boolean => {
 	try {
@@ -55,16 +77,8 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 	const file = conductorLockFile(o.root);
 	let held = false;
 
-	// эксклюзивное создание: EEXIST означает «кто-то успел раньше»; прочие ошибки — тоже провал
-	const createOwn = (): boolean => {
-		try {
-			fs.mkdirSync(path.dirname(file), { recursive: true });
-			fs.writeFileSync(file, JSON.stringify({ pid, at: new Date(now()).toISOString() }), { flag: "wx" });
-			return true;
-		} catch {
-			return false;
-		}
-	};
+	// эксклюзивное создание: EEXIST из link означает «кто-то успел раньше»; прочие ошибки — тоже провал
+	const createOwn = (): boolean => writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "create");
 
 	const exists = (): boolean => {
 		try {
@@ -83,9 +97,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 		const raw = readLock(file);
 		// 1. свой pid — обновить сердце; лок всё ещё наш, даже если сердце успело протухнуть
 		if (raw?.pid === pid && typeof raw.at === "string") {
-			try {
-				fs.writeFileSync(file, JSON.stringify({ pid, at: new Date(now()).toISOString() }));
-			} catch {
+			if (!writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "replace")) {
 				return observe(); // сердце не записано — завтра (точнее, через тик) нас могут выбить; не дёргаем очередь вслепую
 			}
 			held = true;
