@@ -29,6 +29,30 @@ export function paneLooksAlive(dead: boolean, cmd: string): boolean {
 	return !dead && !cmd.startsWith("-") && !SHELL_CMDS.has(cmd);
 }
 
+export interface PaneInfo { dead: boolean; cmd: string; createdSec: number }
+
+/** Снимок всех панелей ОДНИМ вызовом; tmux недоступен или панелей нет — пустая карта. */
+export function listPanes(): Map<string, PaneInfo> {
+	const out = new Map<string, PaneInfo>();
+	let raw = "";
+	try {
+		raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}");
+	} catch {
+		return out;
+	}
+	for (const line of raw.split("\n")) {
+		const [id, dead, cmd = "", created = ""] = line.split("|");
+		if (!id.startsWith("%")) continue;
+		out.set(id, { dead: dead === "1", cmd, createdSec: Number(created) || 0 });
+	}
+	return out;
+}
+
+/** Закрыть панель. Бросает, если панели уже нет — вызывающий трактует это как «уже убрали». */
+export function killPane(pane: string): void {
+	tmux("kill-pane", "-t", pane);
+}
+
 /** Состояние панели одним вызовом; бросает, если панели нет. */
 export function paneState(pane: string): { dead: boolean; cmd: string } {
 	const [deadField, cmdField = ""] = tmux("list-panes", "-t", pane, "-F", "#{pane_dead} #{pane_current_command}").split("\n")[0].split(" ");
