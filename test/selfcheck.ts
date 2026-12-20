@@ -11,6 +11,7 @@ import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
+import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -734,6 +735,133 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	// (заодно добивает брошенную на stderr-гонке waitForStage — иначе она держала бы event loop)
 	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
 	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
+}
+
+// conductor: лок проекта с сердцем — право тикать ровно у одного инстанса
+{
+	const readLock = (root: string) => JSON.parse(fs.readFileSync(conductorLockFile(root), "utf8")) as { pid: number; at: string };
+	const writeLock = (root: string, s: string) => {
+		fs.mkdirSync(path.join(root, ".pi", "pipeline"), { recursive: true });
+		fs.writeFileSync(conductorLockFile(root), s);
+	};
+	const T = 1_700_000_000_000;
+	const TH = T + HEARTBEAT_MS + 1; // «сердце протухло»
+
+	assert.equal(conductorLockFile("/p"), path.join("/p", ".pi", "pipeline", "conductor.lock"), "conductor: путь лока");
+
+	// первый тик берёт проект, дальше — только обновление сердца без took
+	const proj = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	assert.equal(conductorOwner(proj), null, "conductor: нет лока — owner null");
+	const g1 = conductorGate({ root: proj, pid: 111, now: () => T, pidAlive: () => true });
+	assert.equal(g1.heldNow(), false, "conductor: до первого tryHold не держим");
+	assert.deepEqual(g1.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: первый тик берёт проект");
+	assert.equal(readLock(proj).pid, 111);
+	const atFirst = readLock(proj).at;
+	const g1b = conductorGate({ root: proj, pid: 111, now: () => T + 5_000, pidAlive: () => true });
+	assert.deepEqual(g1b.tryHold(), { held: true, took: false }, "conductor: держим — повторный тик без took");
+	assert.equal(readLock(proj).pid, 111);
+	assert.notEqual(readLock(proj).at, atFirst, "conductor: тик обновляет сердце");
+	assert.equal(g1b.heldNow(), true, "conductor: heldNow после взятия — true");
+
+	// чужой живой pid + свежее сердце — наблюдатель
+	const g2 = conductorGate({ root: proj, pid: 222, now: () => T + 5_000, pidAlive: () => true });
+	assert.deepEqual(g2.tryHold(), { held: false, took: false }, "conductor: чужой живой + свежее сердце — наблюдатель");
+	assert.equal(g2.heldNow(), false, "conductor: heldNow отражает последний tryHold");
+
+	// мёртвый pid владельца — захват в ближайшем тике
+	const g3 = conductorGate({ root: proj, pid: 333, now: () => T + 5_000, pidAlive: (p) => p !== 111 });
+	assert.deepEqual(g3.tryHold(), { held: true, took: true, from: "dead" }, "conductor: мёртвый pid — захват");
+	assert.equal(readLock(proj).pid, 333);
+
+	// владелец жив, но сердце протухло — захват по порогу; ровно на пороге — ещё жив
+	const g4 = conductorGate({ root: proj, pid: 444, now: () => TH + 5_000, pidAlive: () => true });
+	assert.deepEqual(g4.tryHold(), { held: true, took: true, from: "stale" }, "conductor: сердце протухло — захват");
+	const projB = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gA = conductorGate({ root: projB, pid: 111, now: () => T, pidAlive: () => true });
+	gA.tryHold();
+	const gEdge = conductorGate({ root: projB, pid: 222, now: () => T + HEARTBEAT_MS, pidAlive: () => true });
+	assert.deepEqual(gEdge.tryHold(), { held: false, took: false }, "conductor: ровно на пороге сердца — ещё жив");
+
+	// побитый лок и лок без pid: владелец не доказан — наблюдатель НЕ вечный, tryHold берёт проект
+	for (const broken of ["{ nope", JSON.stringify({ at: new Date(T).toISOString() }), ""]) {
+		const pBrk = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBrk, broken);
+		assert.equal(conductorOwner(pBrk), null, "conductor: побитый лок — owner null");
+		const gBrk = conductorGate({ root: pBrk, pid: 666, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBrk.tryHold(), { held: true, took: true, from: "dead" }, "conductor: побитый лок — берём проект");
+		assert.equal(readLock(pBrk).pid, 666);
+		fs.rmSync(pBrk, { recursive: true });
+	}
+	// нечисловой `at` при живом pid — сердце не читается = протухло, а не «жив»
+	{
+		const pBadAt = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBadAt, JSON.stringify({ pid: 111, at: "не дата" }));
+		const gBadAt = conductorGate({ root: pBadAt, pid: 666, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBadAt.tryHold(), { held: true, took: true, from: "stale" }, "conductor: нечитаемое сердце — захват, не вечное наблюдение");
+		fs.rmSync(pBadAt, { recursive: true });
+	}
+
+	// каталога .pi/pipeline ещё нет (первый запуск) — tryHold не бросает и берёт проект
+	const projC = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gC = conductorGate({ root: projC, pid: 888, now: () => T, pidAlive: () => true });
+	assert.deepEqual(gC.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: нет каталога — берём без броска");
+	assert.ok(fs.existsSync(conductorLockFile(projC)), "conductor: лок создан в несуществующем каталоге");
+
+	// гонка двух воришек: проигравший сверяется после записи и становится наблюдателем.
+	// now() впрыскивает чужой лок в окно между нашим unlink и эксклюзивным созданием.
+	const projD = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gD = conductorGate({ root: projD, pid: 999, now: () => T, pidAlive: () => true });
+	gD.tryHold();
+	let nowCalls = 0;
+	const gThief = conductorGate({
+		root: projD, pid: 800, pidAlive: () => true,
+		// 2-й вызов now() — внутри takeover, между нашим unlink и созданием: в окно успевает вписаться чужой лок
+		now: () => { if (++nowCalls === 2) fs.writeFileSync(conductorLockFile(projD), JSON.stringify({ pid: 777, at: new Date(TH).toISOString() })); return TH; },
+	});
+	assert.deepEqual(gThief.tryHold(), { held: false, took: false }, "conductor: проиграли гонку — наблюдатель");
+	assert.equal(readLock(projD).pid, 777, "conductor: проигравший не затёр победителя");
+	assert.equal(gThief.heldNow(), false);
+	assert.deepEqual(gThief.tryHold(), { held: false, took: false }, "conductor: следующий тик видит живого владельца");
+
+	// tickAsConductor: наблюдатель не дёргает fn; took вызывает onTook до fn
+	const projE = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gObs = conductorGate({ root: projE, pid: 111, now: () => T, pidAlive: () => true });
+	gObs.tryHold();
+	const gWatch = conductorGate({ root: projE, pid: 222, now: () => T, pidAlive: () => true });
+	let fnCalls = 0;
+	assert.equal(tickAsConductor(gWatch, () => { fnCalls++; }), false, "conductor: наблюдатель — fn не вызвана");
+	assert.equal(fnCalls, 0);
+	const tookSeen: string[] = [];
+	const gNew = conductorGate({ root: projE, pid: 333, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => true });
+	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true, "conductor: захват — fn вызвана");
+	assert.deepEqual(tookSeen, ["stale"], "conductor: onTook получает источник захвата");
+	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true);
+	assert.deepEqual(tookSeen, ["stale"], "conductor: на удержании onTook не повторяется");
+	assert.equal(fnCalls, 2);
+	const gDead = conductorGate({ root: projE, pid: 444, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => false });
+	assert.equal(tickAsConductor(gDead, () => {}, (f) => { tookSeen.push(f); }), true);
+	assert.deepEqual(tookSeen, ["stale", "dead"], "conductor: onTook(\"dead\") при захвате мёртвого");
+
+	// owner() — только чтение, без побочных эффектов; agentSession — флаг поднятого процесса
+	// (в projE к этому моменту держатель — gDead после захвата мёртвого)
+	assert.deepEqual(gObs.owner(), { pid: 444, at: readLock(projE).at }, "conductor: owner() читает лок");
+	assert.deepEqual(conductorOwner(projE), gObs.owner());
+	const projF = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	writeLock(projF, "{ nope");
+	assert.equal(conductorOwner(projF), null, "conductor: conductorOwner на битый лок — null");
+	assert.deepEqual(gObs.owner(), conductorOwner(projE), "conductor: gate.owner — она же conductorOwner");
+	process.env.PI_CMDER_ROLE = "agent";
+	assert.equal(agentSession(), true, "conductor: PI_CMDER_ROLE=agent — поднятый процесс");
+	delete process.env.PI_CMDER_ROLE;
+	assert.equal(agentSession(), false, "conductor: без флага — обычная сессия");
+
+	fs.rmSync(proj, { recursive: true });
+	fs.rmSync(projB, { recursive: true });
+	fs.rmSync(projC, { recursive: true });
+	fs.rmSync(projD, { recursive: true });
+	fs.rmSync(projE, { recursive: true });
+	fs.rmSync(projF, { recursive: true });
+	console.log("conductor: OK");
 }
 
 console.log("selfcheck: OK");

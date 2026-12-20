@@ -1,0 +1,150 @@
+/**
+ * Выбор conductor'а: файл-лок `<root>/.pi/pipeline/conductor.lock` с сердцем.
+ * В проекте тикает ровно один инстанс расширения (очередь, watchdog,
+ * эскалации); остальные — наблюдатели. Освобождения нет: смерть владельца
+ * видна по мёртвому pid, зависшего выбивает порог сердца.
+ * Порядок проверок в tryHold задан спеком и менять его нельзя.
+ */
+import fs from "node:fs";
+import path from "node:path";
+
+/** Порог сердца: живее — но не пишущий — conductor выбивается через столько. */
+export const HEARTBEAT_MS = 30_000;
+
+export type Hold = { held: boolean; took: boolean; from?: "fresh" | "dead" | "stale" };
+
+export interface ConductorGate {
+	tryHold(): Hold;
+	heldNow(): boolean;
+	owner(): { pid: number; at: string } | null;
+}
+
+export const conductorLockFile = (root: string): string => path.join(root, ".pi", "pipeline", "conductor.lock");
+
+/** Только прочитать лок, без побочных эффектов; битый/отсутствующий → null. */
+export function conductorOwner(root: string): { pid: number; at: string } | null {
+	const raw = readLock(conductorLockFile(root));
+	return raw && typeof raw.pid === "number" && typeof raw.at === "string" ? { pid: raw.pid, at: raw.at } : null;
+}
+
+/** Поднятый conductor'ом процесс (панель, rpc-ребёнок) — на лок не претендует. */
+export const agentSession = (): boolean => process.env.PI_CMDER_ROLE === "agent";
+
+const readLock = (file: string): { pid?: unknown; at?: unknown } | null => {
+	try {
+		return JSON.parse(fs.readFileSync(file, "utf8"));
+	} catch {
+		return null;
+	}
+};
+
+// ESRCH — процесс мёртв; EPERM — чужой процесс, т.е. жив
+const pidAliveDefault = (pid: number): boolean => {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code !== "ESRCH";
+	}
+};
+
+export function conductorGate(o: { root: string; pid?: number; now?: () => number; pidAlive?: (pid: number) => boolean }): ConductorGate {
+	const pid = o.pid ?? process.pid;
+	const now = o.now ?? Date.now;
+	const pidAlive = o.pidAlive ?? pidAliveDefault;
+	const file = conductorLockFile(o.root);
+	let held = false;
+
+	// эксклюзивное создание: EEXIST означает «кто-то успел раньше»; прочие ошибки — тоже провал
+	const createOwn = (): boolean => {
+		try {
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, JSON.stringify({ pid, at: new Date(now()).toISOString() }), { flag: "wx" });
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	const exists = (): boolean => {
+		try {
+			return fs.existsSync(file);
+		} catch {
+			return true; // не смогли спросить — считаем, что файл есть: пусть решает unlink в takeover
+		}
+	};
+
+	const observe = (): Hold => {
+		held = false;
+		return { held: false, took: false };
+	};
+
+	const tryHold = (): Hold => {
+		const raw = readLock(file);
+		// 1. свой pid — обновить сердце; лок всё ещё наш, даже если сердце успело протухнуть
+		if (raw?.pid === pid && typeof raw.at === "string") {
+			try {
+				fs.writeFileSync(file, JSON.stringify({ pid, at: new Date(now()).toISOString() }));
+			} catch {
+				return observe(); // сердце не записано — завтра (точнее, через тик) нас могут выбить; не дёргаем очередь вслепую
+			}
+			held = true;
+			return { held: true, took: false };
+		}
+		const foreign = typeof raw?.pid === "number" && typeof raw.at === "string" ? raw : null;
+		// 2. файла нет / не читается / нет числа pid. Битый файл на диске —
+		// владелец не доказан: захватываем как мёртвого, иначе проект навсегда в наблюдателях.
+		if (!foreign) {
+			if (raw !== null || exists()) return takeover("dead");
+			if (createOwn()) {
+				held = true;
+				return { held: true, took: true, from: "fresh" };
+			}
+			const reread = readLock(file); // EEXIST: кто-то успел — смотрим на него, как на чужого
+			if (typeof reread?.pid !== "number" || typeof reread.at !== "string") return reread ? takeover("dead") : observe();
+			if (reread.pid === pid) {
+				held = true;
+				return { held: true, took: false }; // гонка: файл фактически уже наш
+			}
+			return checkForeign(reread.pid, reread.at);
+		}
+		// 3. чужой pid
+		return checkForeign(foreign.pid as number, foreign.at as string);
+	};
+
+	// unlink + эксклюзивное создание + сверка после записи — два одновременных
+	// воришки не должны тикать оба: проигравший увидит в файле чужой pid
+	// (или споткнётся на EEXIST) и станет наблюдателем до следующего тика
+	const takeover = (from: "dead" | "stale"): Hold => {
+		try {
+			fs.unlinkSync(file);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "ENOENT") return observe();
+		}
+		if (!createOwn()) return observe();
+		if (readLock(file)?.pid !== pid) return observe(); // сверка после записи
+		held = true;
+		return { held: true, took: true, from };
+	};
+
+	const checkForeign = (ownerPid: number, at: string): Hold => {
+		// invert-сравнение: нечисловой `at` (NaN) — тоже протухшее сердце, а не «жив»
+		const fresh = now() - Date.parse(at) <= HEARTBEAT_MS;
+		if (fresh && pidAlive(ownerPid)) {
+			held = false;
+			return { held: false, took: false };
+		}
+		return takeover(pidAlive(ownerPid) ? "stale" : "dead");
+	};
+
+	return { tryHold, heldNow: () => held, owner: () => conductorOwner(o.root) };
+}
+
+/** Тик «только если держим»: took вызывает onTook (стартовая эскалация) до fn. */
+export function tickAsConductor(g: ConductorGate, fn: () => void, onTook?: (from: NonNullable<Hold["from"]>) => void): boolean {
+	const h = g.tryHold();
+	if (!h.held) return false;
+	if (h.took && h.from) onTook?.(h.from);
+	fn();
+	return true;
+}
