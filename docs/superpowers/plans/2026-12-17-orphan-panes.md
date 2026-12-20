@@ -15,6 +15,7 @@
 - Работаем в **двух репозиториях**, каждая задача знает только свой:
   - `PI_CMDER = /Users/budaev/Code/PI_AGENT/pi-commander`, ветка `feat/orphan-panes` (создаётся от `master` **после** мержа `feat/agent-transparency`);
   - `PI_EXT = /Users/budaev/.pi/agent/git/github.com/stelmakhdigital/pi-extensions`, ветка `feat/orphan-panes` от `master`.
+- Ветки создаются **до** первого коммита (в этой истории доки дважды уходили в `master`). Якоря строк в плане писались до v0.9.0/v0.9.1 — перед правкой сверять `grep`, а не номер строки.
 - Grace подагента — **120 с** (`ORPHAN_GRACE_MS = 120_000`), панели из реестра — **600 с** (`PANEL_GRACE_MS = 600_000`). В env не выносим.
 - Молча закрывать нельзя: перед `kill-pane` — хвост экрана в уведомление (формат `formatPaneTail`), упал capture — уведомление уходит без хвоста, но не молчит.
 - `capture-pane` в регулярных тиках запрещён: один `list-panes -a -F` на свип, `capture-pane` — только в момент закрытия.
@@ -29,6 +30,36 @@
 - **Два уборщика на одном следе** (расширение и conductor): операция идемпотентна, второй видит «панели нет» и молча убирает след.
 - **След побит/непарсится** — кандидата нет, файл не трогаем: лучше висящее окно, чем закрытый чужой терминал.
 - **Своя панель и панель, где человек печатает** — не закрываются ни при каком возрасте.
+
+---
+
+### Task 0 (PI_EXT): панель подагента не имеет права быть conductor'ом
+
+**Files:**
+- Modify: `extensions/subagents/index.ts` (массив `envPrefix` в `buildLaunchScript`, ~строка 640)
+- Test: `test/subagents.test.mjs` (блок `buildLaunchScript`, ~строки 383-406)
+
+**Interfaces:**
+- Consumes: ничего.
+- Produces: launch-скрипт подагента поднимает `pi` с `PI_CMDER_ROLE=agent` — conductor в этой сессии не претендует на лок проекта (механизм — pi-commander v0.9.1, `agentSession()` в `conductor.ts`).
+
+Зачем: панель подагента поднимается этим расширением, а не conductor'ом, `cd` идёт в каталог проекта, и без флага такая сессия по правилам v0.9.1 считается обычным пользователем конвейера — вправе взять `.pi/pipeline/conductor.lock` и при взятии эскалировать активную задачу, которую ведёт настоящий conductor. Это ровно тот класс, который закрыт для панелей самого conductor'а (`piPanelCmd`), но жив для панелей subagents.
+
+- [ ] **Step 1: Падающий тест** — рядом с существующей проверкой env (`assert(envLine.includes("PI_SUBAGENTS_CHILD_ID=id123456"))`):
+
+```js
+	assert(envLine.includes("PI_CMDER_ROLE=agent"), "панель подагента не претендует на роль conductor'а");
+```
+
+- [ ] **Step 2: Убедиться, что тест падает** (`node test/subagents.test.mjs`).
+- [ ] **Step 3: Реализовать** — в массив `envPrefix` добавить строку `PI_CMDER_ROLE=agent` (рядом с `PI_SUBAGENTS_AUTO_EXIT`, без кавычек — значения константные). Комментарий в одну строку: зачем флаг дочернему pi.
+- [ ] **Step 4: Прогнать тесты** — `node test/subagents.test.mjs`, зелёные, вывод чистый.
+- [ ] **Step 5: Коммит**
+
+```bash
+git add extensions/subagents/index.ts test/subagents.test.mjs
+git commit -m "оркестратор: панель подагента поднимается с PI_CMDER_ROLE=agent"
+```
 
 ---
 
