@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript strict, ESM с `.ts`-импортами, Node ≥ 22, tmux 3.x; тесты — собственный selfcheck/e2e/tools, без сети, tmux и LLM.
 
-**Spec:** `docs/superpowers/specs/2026-12-17-agent-liveness-design.md`
+**Spec:** `docs/specs/2026-12-17-agent-liveness-design.md`
 
 ## Global Constraints
 

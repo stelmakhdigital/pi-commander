@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript, node:fs/path, тесты — `test/selfcheck.ts` (assert), `test/tools.ts` (фейковый pi-хост), `test/e2e.ts`.
 
-**Spec:** `docs/superpowers/specs/2026-12-18-conductor-election-design.md` — читать целиком, план спорит со спеком, а не заменяет его.
+**Spec:** `docs/specs/2026-12-18-conductor-election-design.md` — читать целиком, план спорит со спеком, а не заменяет его.
 
 ## Global Constraints
 

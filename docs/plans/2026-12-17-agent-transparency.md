@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript (без сборки, jiti), node:fs, тесты — assert-скрипты в `test/`, гейт `npm test`.
 
-**Spec:** `docs/superpowers/specs/2026-12-17-agent-transparency-design.md`
+**Spec:** `docs/specs/2026-12-17-agent-transparency-design.md`
 
 ## Global Constraints
 
@@ -92,7 +92,7 @@ git commit -m "feat: чтение снапшотов подагентов и у�
 
 **Files:**
 - Modify: `activity.ts`
-- Modify: `docs/superpowers/specs/2026-12-17-agent-transparency-design.md` (список терминальных этапов)
+- Modify: `docs/specs/2026-12-17-agent-transparency-design.md` (список терминальных этапов)
 - Test: `test/selfcheck.ts`
 
 **Interfaces:**

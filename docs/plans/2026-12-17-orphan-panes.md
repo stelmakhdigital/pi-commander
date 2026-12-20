@@ -8,7 +8,7 @@
 
 **Tech Stack:** TypeScript без сборки (jiti), node:fs, tmux CLI; тесты — `npm test` (pi-commander) и `node test/subagents.test.mjs` (pi-extensions).
 
-**Spec:** `docs/superpowers/specs/2026-12-17-orphan-panes-design.md` (в pi-commander)
+**Spec:** `docs/specs/2026-12-17-orphan-panes-design.md` (в pi-commander)
 
 ## Global Constraints
 
