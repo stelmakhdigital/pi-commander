@@ -840,6 +840,31 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert.equal(gThief.heldNow(), false);
 	assert.deepEqual(gThief.tryHold(), { held: false, took: false }, "conductor: следующий тик видит живого владельца");
 
+	// Сверка после записи через шов read: создание удалось, но перечитывание показало
+	// чужого живого победителя — становимся наблюдателем и не трогает его файл.
+	// Подстановка на read — легальный момент гонки между нашей записью и сверкой
+	// (now/pidAlive вызываются до записи, через них это окно не поймать).
+	{
+		const pRead = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		let readCalls = 0;
+		const gRead = conductorGate({
+			root: pRead, pid: 800, now: () => T, pidAlive: (p) => p === 777,
+			read: () => {
+				++readCalls;
+				if (readCalls === 1) return { pid: 121, at: new Date(T).toISOString() }; // мёртвый владелец
+				// перечитывание после создания: в этот момент в лок вписался внешний победитель
+				if (readCalls === 2) fs.writeFileSync(conductorLockFile(pRead), JSON.stringify({ pid: 777, at: new Date(T).toISOString() }));
+				return { pid: 777, at: new Date(T).toISOString() }; // чужой живой pid
+			},
+		});
+		assert.deepEqual(gRead.tryHold(), { held: false, took: false }, "conductor: сверка после записи увидела чужой живой pid — наблюдатель");
+		assert.equal(gRead.heldNow(), false, "conductor: сверка после записи — не удержались");
+		assert.equal(readLock(pRead).pid, 777, "conductor: проигравший по сверке не затёр победителя");
+		assert.deepEqual(gRead.tryHold(), { held: false, took: false }, "conductor: следующий тик после сверки видит живого владельца");
+		assert.equal(readLock(pRead).pid, 777, "conductor: наблюдатель больше не пишет в лок");
+		fs.rmSync(pRead, { recursive: true });
+	}
+
 	// tickAsConductor: наблюдатель не дёргает fn; took вызывает onTook до fn
 	const projE = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
 	const gObs = conductorGate({ root: projE, pid: 111, now: () => T, pidAlive: () => true });

@@ -70,10 +70,12 @@ const pidAliveDefault = (pid: number): boolean => {
 	}
 };
 
-export function conductorGate(o: { root: string; pid?: number; now?: () => number; pidAlive?: (pid: number) => boolean }): ConductorGate {
+export function conductorGate(o: { root: string; pid?: number; now?: () => number; pidAlive?: (pid: number) => boolean; read?: (file: string) => { pid?: unknown; at?: unknown } | null }): ConductorGate {
 	const pid = o.pid ?? process.pid;
 	const now = o.now ?? Date.now;
 	const pidAlive = o.pidAlive ?? pidAliveDefault;
+	// шов чтения: все перечитывания локи идут через него (сверка после записи иначе непроверяема)
+	const read = o.read ?? readLock;
 	const file = conductorLockFile(o.root);
 	let held = false;
 
@@ -94,7 +96,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 	};
 
 	const tryHold = (): Hold => {
-		const raw = readLock(file);
+		const raw = read(file);
 		// 1. свой pid — обновить сердце; лок всё ещё наш, даже если сердце успело протухнуть
 		if (raw?.pid === pid && typeof raw.at === "string") {
 			if (!writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "replace")) {
@@ -112,7 +114,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 				held = true;
 				return { held: true, took: true, from: "fresh" };
 			}
-			const reread = readLock(file); // EEXIST: кто-то успел — смотрим на него, как на чужого
+			const reread = read(file); // EEXIST: кто-то успел — смотрим на него, как на чужого
 			if (typeof reread?.pid !== "number" || typeof reread.at !== "string") return reread ? takeover("dead") : observe();
 			if (reread.pid === pid) {
 				held = true;
@@ -134,7 +136,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 			if ((e as NodeJS.ErrnoException).code !== "ENOENT") return observe();
 		}
 		if (!createOwn()) return observe();
-		if (readLock(file)?.pid !== pid) return observe(); // сверка после записи
+		if (read(file)?.pid !== pid) return observe(); // сверка после записи
 		held = true;
 		return { held: true, took: true, from };
 	};
