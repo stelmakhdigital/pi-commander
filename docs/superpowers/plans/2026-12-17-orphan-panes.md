@@ -45,16 +45,16 @@
 
 Зачем: панель подагента поднимается этим расширением, а не conductor'ом, `cd` идёт в каталог проекта, и без флага такая сессия по правилам v0.9.1 считается обычным пользователем конвейера — вправе взять `.pi/pipeline/conductor.lock` и при взятии эскалировать активную задачу, которую ведёт настоящий conductor. Это ровно тот класс, который закрыт для панелей самого conductor'а (`piPanelCmd`), но жив для панелей subagents.
 
-- [ ] **Step 1: Падающий тест** — рядом с существующей проверкой env (`assert(envLine.includes("PI_SUBAGENTS_CHILD_ID=id123456"))`):
+- [x] **Step 1: Падающий тест** — рядом с существующей проверкой env (`assert(envLine.includes("PI_SUBAGENTS_CHILD_ID=id123456"))`):
 
 ```js
 	assert(envLine.includes("PI_CMDER_ROLE=agent"), "панель подагента не претендует на роль conductor'а");
 ```
 
-- [ ] **Step 2: Убедиться, что тест падает** (`node test/subagents.test.mjs`).
-- [ ] **Step 3: Реализовать** — в массив `envPrefix` добавить строку `PI_CMDER_ROLE=agent` (рядом с `PI_SUBAGENTS_AUTO_EXIT`, без кавычек — значения константные). Комментарий в одну строку: зачем флаг дочернему pi.
-- [ ] **Step 4: Прогнать тесты** — `node test/subagents.test.mjs`, зелёные, вывод чистый.
-- [ ] **Step 5: Коммит**
+- [x] **Step 2: Убедиться, что тест падает** (`node test/subagents.test.mjs`).
+- [x] **Step 3: Реализовать** — в массив `envPrefix` добавить строку `PI_CMDER_ROLE=agent` (рядом с `PI_SUBAGENTS_AUTO_EXIT`, без кавычек — значения константные). Комментарий в одну строку: зачем флаг дочернему pi.
+- [x] **Step 4: Прогнать тесты** — `node test/subagents.test.mjs`, зелёные, вывод чистый.
+- [x] **Step 5: Коммит**
 
 ```bash
 git add extensions/subagents/index.ts test/subagents.test.mjs
