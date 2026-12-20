@@ -786,18 +786,28 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	const gEdge = conductorGate({ root: projB, pid: 222, now: () => T + HEARTBEAT_MS, pidAlive: () => true });
 	assert.deepEqual(gEdge.tryHold(), { held: false, took: false }, "conductor: ровно на пороге сердца — ещё жив");
 
-	// зависший conductor не возвращает себе лок вслепую: свой pid в локе, но собственное
-	// сердце протухло — по порогу нас уже мог выбить законный наследник. Лок написан напрямую
-	// нашим pid; tryHold обязан отдать тик и НЕ тронуть файл (ни pid, ни at).
+	// Одинокий conductor с протухшим своим локом: наследника нет, файл по-прежнему наш —
+	// отказ писать превращается в вечное наблюдение (очередь стоит). Протухшее своё сердце
+	// уходит в шаг 3: захват по stale (unlink + создание + сверка), файл — наш со свежим at.
 	{
 		const pFrozen = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
-		const frozen = JSON.stringify({ pid: 111, at: new Date(T).toISOString() });
-		writeLock(pFrozen, frozen);
+		writeLock(pFrozen, JSON.stringify({ pid: 111, at: new Date(T).toISOString() }));
 		const gFrozen = conductorGate({ root: pFrozen, pid: 111, now: () => TH, pidAlive: () => true });
-		assert.deepEqual(gFrozen.tryHold(), { held: false, took: false }, "conductor: протухшее собственное сердце — тик отдаём");
-		assert.equal(gFrozen.heldNow(), false, "conductor: протухшее собственное сердце — не держим");
-		assert.equal(fs.readFileSync(conductorLockFile(pFrozen), "utf8"), frozen, "conductor: протухший лок не тронут (ни at, ни pid)");
+		assert.deepEqual(gFrozen.tryHold(), { held: true, took: true, from: "stale" }, "conductor: протухшее собственное сердце — захват по stale, не вечное наблюдение");
+		assert.equal(readLock(pFrozen).pid, 111, "conductor: после stale-захвата своего лока pid — наш");
+		assert.equal(readLock(pFrozen).at, new Date(TH).toISOString(), "conductor: после stale-захвата сердце свежее и читается");
+		assert.deepEqual(gFrozen.tryHold(), { held: true, took: false }, "conductor: второй тик после stale-захвата — обычное сердце");
 		fs.rmSync(pFrozen, { recursive: true });
+	}
+
+	// скачок часов назад: своё `at` в будущем (now - own < 0) — сердце живое, обновляем как обычно
+	{
+		const pBack = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBack, JSON.stringify({ pid: 111, at: new Date(T + 60_000).toISOString() }));
+		const gBack = conductorGate({ root: pBack, pid: 111, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBack.tryHold(), { held: true, took: false }, "conductor: часы назад — сердце в будущем живое");
+		assert.equal(readLock(pBack).at, new Date(T).toISOString(), "conductor: часы назад — сердце обновлено");
+		fs.rmSync(pBack, { recursive: true });
 	}
 
 	// побитый лок и лок без pid: владелец не доказан — наблюдатель НЕ вечный, tryHold берёт проект

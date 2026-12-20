@@ -106,18 +106,19 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 
 	const tryHold = (): Hold => {
 		const raw = read(file);
-		// 1. свой pid — обновить сердце, пока оно живое; протухшее — шаг назад (см. ниже)
+		// 1. свой pid — обновить сердце, пока оно живое (или не читается); протухшее — шаг 3
 		if (raw?.pid === pid && typeof raw.at === "string") {
-			// Собственное сердце протухло => нас уже мог выбить законный наследник (см. спеку:
-			// «зависшего выбивает порог сердца»). Не затираем его лок слепым replace — шаг назад,
-			// следующий тик увидит правду о владельце.
+			// Собственное сердце протухло => нас мог выбить законный наследник («зависшего выбивает
+			// порог сердца»). Не обновляем его вслепую: проваливаемся в шаг 3 (takeover по stale) —
+			// unlink + эксклюзивное создание + сверка после записи. Если наследник уже успел — его
+			// pid всплывёт при сверке и мы станем наблюдателем (окно ≤1 тика, как в спеке).
 			const own = Date.parse(raw.at);
-			if (Number.isFinite(own) && now() - own > HEARTBEAT_MS) return observe();
-			if (!writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "replace")) {
-				return observe(); // сердце не записано — завтра (точнее, через тик) нас могут выбить; не дёргаем очередь вслепую
+			const ownStale = Number.isFinite(own) && now() - own > HEARTBEAT_MS;
+			if (!ownStale) {
+				if (!writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "replace")) return observe(); // сердце не записано — через тик нас могут выбить; не дёргаем очередь вслепую
+				held = true;
+				return { held: true, took: false };
 			}
-			held = true;
-			return { held: true, took: false };
 		}
 		const foreign = typeof raw?.pid === "number" && typeof raw.at === "string" ? raw : null;
 		// 2. файла нет / не читается / нет числа pid. Битый файл на диске —
