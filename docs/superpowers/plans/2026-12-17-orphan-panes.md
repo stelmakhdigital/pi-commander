@@ -116,7 +116,7 @@ await check("pane record путь и цикл", () => {
 **Interfaces:**
 - Consumes: `paneRecordFile`, `readSnapshot` (уже), `ensureBackend().close`, `createTmuxBackend().captureTail`.
 - Consumes additionally: `#{pane_created}` из того же `list-panes` (защита от переиспользования id, Global Constraints).
-- Produces: `type PaneInfo = { dead: boolean; cmd: string; createdSec: number }`; `orphanCandidate(o: { paneId: string; ageMs: number; panes: Map<string, PaneInfo>; selfPane: string; graceMs: number }): boolean` — где `ageMs` это возраст **метки** (mtime следа), а не панели; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, nowMs, graceMs, close: (paneId, tail) => void): string[]` (возвращает закрытые pane id).
+- Produces: `type PaneInfo = { dead: boolean; cmd: string; createdSec: number }`; `orphanCandidate(o: { paneId: string; ageMs: number; panes: Map<string, PaneInfo>; selfPane: string; graceMs: number }): boolean` — где `ageMs` это возраст **метки** (mtime следа), а не панели; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, nowMs, graceMs, selfPane, close: (paneId) => void): string[]` (возвращает закрытые pane id). Хвост передаётся АРГУМЕНТОМ не обязан быть: `capture-pane` делает проводка внутри `close` — так «только в момент закрытия» гарантируется структурой, а не внимательностью.
 - Правило возраста внутри `orphanCandidate`: `pane.createdSec * 1000 > ageMs-момент записи метки` ⇒ панель новее следа ⇒ это не наша панель, `false`. Формально: кандидат только если `createdSec <= (nowMs - ageMs)/1000 + 2` (допуск 2 с на округление tmux до секунды).
 
 - [ ] **Step 0: Мелочь из ревью Task 1 + эпоха сервера.** (а) `dropPaneRecord` сейчас вызывается
