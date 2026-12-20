@@ -23,9 +23,9 @@ const task: TaskState = {
 };
 
 const agents: Agent[] = [
-	{ name: "w", role: "worker", surface: { kind: "tmux", target: "%1" } },
-	{ name: "p", role: "planner", surface: { kind: "tmux", target: "%2" } },
-	{ name: "j", role: "judge", surface: { kind: "tmux", target: "%3" } },
+	{ name: "w", role: "worker", surface: { kind: "tmux", target: "%1" } , registeredAt: null },
+	{ name: "p", role: "planner", surface: { kind: "tmux", target: "%2" } , registeredAt: null },
+	{ name: "j", role: "judge", surface: { kind: "tmux", target: "%3" } , registeredAt: null },
 ];
 
 const sent: string[] = [];
@@ -81,7 +81,7 @@ fs.mkdirSync(path.join(dir2, "round-1"), { recursive: true });
 const t2: TaskState = { id: "T-abort", dir: dir2, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n2: string[] = [];
 const p2 = runTask(t2, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%9" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%9" } , registeredAt: null }],
 	sendTo: () => {}, alive: () => true, notify: (t) => n2.push(t),
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «работает» (done-файла нет)
@@ -99,7 +99,7 @@ fs.mkdirSync(path.join(dir3, "round-1"), { recursive: true });
 const t3: TaskState = { id: "T-esc", dir: dir3, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n3: string[] = [];
 const p3 = runTask(t3, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%9" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%9" } , registeredAt: null }],
 	sendTo: () => {}, alive: () => true, notify: (t) => n3.push(t),
 });
 await new Promise((r) => setTimeout(r, 2000)); // worker «зациклился» (done-файла нет)
@@ -118,7 +118,7 @@ fs.mkdirSync(path.join(dir4, "round-1"), { recursive: true });
 const t4: TaskState = { id: "T-err", dir: dir4, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n4: string[] = [];
 const p4 = runTask(t4, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null }],
 	// worker «упал» до финального шага: отчёт есть, done-worker — нет
 	sendTo: (a) => { if (a.role === "worker") fs.writeFileSync(path.join(dir4, "round-1", "worker-report.md"), "# r\n## Статус: упал\n"); },
 	alive: () => true,
@@ -140,7 +140,7 @@ fs.mkdirSync(path.join(dir5, "round-1"), { recursive: true });
 const t5: TaskState = { id: "T-pane", dir: dir5, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n5: string[] = [];
 await runTask(t5, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%5" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "tmux", target: "%5" } , registeredAt: null }],
 	sendTo: () => {},
 	alive: () => false, // панель умерла до начала этапа
 	notify: (t) => n5.push(t),
@@ -159,8 +159,8 @@ const t6: TaskState = { id: "T-qaerr", dir: dir6, base_head: null, cwd, round: 1
 const n6: string[] = [];
 await runTask(t6, {
 	agents: [
-		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%6" } },
-		{ name: "p", role: "planner", surface: { kind: "rpc" } },
+		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%6" } , registeredAt: null },
+		{ name: "p", role: "planner", surface: { kind: "rpc" } , registeredAt: null },
 	],
 	sendTo: (a, line) => {
 		if (a.role === "worker" && line.includes("brief-worker")) fs.writeFileSync(path.join(dir6, "round-1", "ask-worker.md"), "[Q1] Что выбрать?");
@@ -181,9 +181,9 @@ const t7: TaskState = { id: "T-jerr", dir: dir7, base_head: null, cwd, round: 1,
 const n7: string[] = [];
 await runTask(t7, {
 	agents: [
-		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%7" } },
-		{ name: "p", role: "planner", surface: { kind: "tmux", target: "%8" } },
-		{ name: "j", role: "judge", surface: { kind: "rpc" } },
+		{ name: "w", role: "worker", surface: { kind: "tmux", target: "%7" } , registeredAt: null },
+		{ name: "p", role: "planner", surface: { kind: "tmux", target: "%8" } , registeredAt: null },
+		{ name: "j", role: "judge", surface: { kind: "rpc" } , registeredAt: null },
 	],
 	sendTo: (a, line) => {
 		const rd = path.join(dir7, line.match(/round-\d+/)![0]);
@@ -225,9 +225,9 @@ const passSendTo = (dir: string) => (a: Agent, line: string) => {
 	}
 };
 const noteAgents: Agent[] = [
-	{ name: "w", role: "worker", surface: { kind: "rpc" } },
-	{ name: "p", role: "planner", surface: { kind: "rpc" } },
-	{ name: "j", role: "judge", surface: { kind: "rpc" } },
+	{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null },
+	{ name: "p", role: "planner", surface: { kind: "rpc" } , registeredAt: null },
+	{ name: "j", role: "judge", surface: { kind: "rpc" } , registeredAt: null },
 ];
 
 const dir8 = path.join(cwd, "T-note");
@@ -268,7 +268,7 @@ fs.mkdirSync(path.join(dir10, "round-1"), { recursive: true });
 const t10: TaskState = { id: "T-note-throw", dir: dir10, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n10: string[] = [];
 await runTask(t10, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null }],
 	sendTo: () => {},
 	alive: () => false, // панель/процесс умерли до начала этапа — немедленная эскалация
 	notify: (t) => n10.push(t),
@@ -286,7 +286,7 @@ fs.mkdirSync(path.join(dir10p, "round-1"), { recursive: true });
 const t10p: TaskState = { id: "T-esc-note", dir: dir10p, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 1, history: [], agents: { worker: "w" }, started_at: "" };
 const n10p: string[] = [];
 await runTask(t10p, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null }],
 	sendTo: () => {},
 	alive: () => false, // актёр мёртв — немедленная эскалация; подагент при этом жив
 	notify: (t) => n10p.push(t),
@@ -309,7 +309,7 @@ const t11: TaskState = { id: "T-abort-note", dir: dir11, base_head: null, cwd, r
 const n11: string[] = [];
 let seenStage11 = "";
 await runTask(t11, {
-	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } }],
+	agents: [{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null }],
 	sendTo: () => {},
 	alive: () => true,
 	notify: (t) => n11.push(t),

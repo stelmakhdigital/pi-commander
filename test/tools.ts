@@ -31,7 +31,7 @@ const mk = (id: string, stage: TaskState["stage"]) => {
 saveRegistry(cwd, {
 	agents: (["w1:worker", "p1:planner", "j1:judge", "x1:judge"] as const).map((s) => {
 		const [name, role] = s.split(":");
-		return { name, role: role as "worker" | "planner" | "judge", surface: { kind: "tmux" as const, target: "%nope" } };
+		return { name, role: role as "worker" | "planner" | "judge", surface: { kind: "tmux" as const, target: "%nope" }, registeredAt: null };
 	}),
 });
 mk("T-a", "worker");
@@ -90,7 +90,7 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	commander({ registerTool: (t: { name: string }) => tools2.set(t.name, t as never), on: () => {} } as never);
 	const cwd2 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-dead-"));
 	const out2 = async (name: string, p: object) => (await tools2.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd2 })).content[0].text;
-	saveRegistry(cwd2, { agents: [{ name: "d1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
+	saveRegistry(cwd2, { agents: [{ name: "d1", role: "worker", surface: { kind: "tmux", target: "%nope" } , registeredAt: null }] });
 	assert.ok((await out2("pipeline_remove", { dead: true })).includes("удалён: d1"), "remove dead=true: умершая панель удалена с первого вызова (без переэскалации пробкой)");
 	assert.ok(!(await out2("pipeline_agents", {})).includes("d1"), "remove dead=true: его нет в реестре");
 }
@@ -106,8 +106,8 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	const out3 = async (name: string, p: object) => (await tools3.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd3 })).content[0].text;
 	saveRegistry(cwd3, {
 		agents: [
-			{ name: "d3", role: "worker", surface: { kind: "tmux", target: "%nope" } },
-			{ name: "r3", role: "planner", surface: { kind: "rpc", cwd: cwd3 } },
+			{ name: "d3", role: "worker", surface: { kind: "tmux", target: "%nope" } , registeredAt: null },
+			{ name: "r3", role: "planner", surface: { kind: "rpc", cwd: cwd3 } , registeredAt: null },
 		],
 	});
 	const r3 = await out3("pipeline_remove", { dead: true });
@@ -123,7 +123,7 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	commander({ registerTool: (t: { name: string }) => tools4.set(t.name, t as never), on: () => {} } as never);
 	const cwd4 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-activity-"));
 	const out4 = async (name: string, p: object) => (await tools4.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd4 })).content[0].text;
-	saveRegistry(cwd4, { agents: [{ name: "w1", role: "worker", surface: { kind: "tmux", target: "%nope" } }] });
+	saveRegistry(cwd4, { agents: [{ name: "w1", role: "worker", surface: { kind: "tmux", target: "%nope" } , registeredAt: null }] });
 	// задача на терминальном этапе done с одним актёром w1 — на нём же проверяется нотка
 	{
 		const dir = path.join(cwd4, ".pi", "pipeline", "T-done");
@@ -186,7 +186,7 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 		commander({ registerTool: (t: { name: string }) => tools5.set(t.name, t as never), on: () => {} } as never);
 		const cwd5 = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-plug-"));
 		const out5 = async (name: string, p: object) => (await tools5.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwd5 })).content[0].text;
-		saveRegistry(cwd5, { agents: [{ name: "s5", role: "worker", surface: { kind: "tmux", target: "%s5" } }] });
+		saveRegistry(cwd5, { agents: [{ name: "s5", role: "worker", surface: { kind: "tmux", target: "%s5" } , registeredAt: null }] });
 		const first = await out5("pipeline_agents", {});
 		assert.ok(first.includes("s5 — worker, tmux %s5 ✓") && !first.includes("МЁРТВ"),
 			"пробка шапки: первая проба с оболочкой — не «МЁРТВ» (одиночное показание ещё жив)");

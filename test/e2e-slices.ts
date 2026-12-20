@@ -26,9 +26,9 @@ const task: TaskState = {
 };
 
 const agents: Agent[] = [
-	{ name: "w", role: "worker", surface: { kind: "rpc" } },
-	{ name: "p", role: "planner", surface: { kind: "tmux", target: "%2" } },
-	{ name: "j", role: "judge", surface: { kind: "tmux", target: "%3" } },
+	{ name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null },
+	{ name: "p", role: "planner", surface: { kind: "tmux", target: "%2" } , registeredAt: null },
+	{ name: "j", role: "judge", surface: { kind: "tmux", target: "%3" } , registeredAt: null },
 ];
 
 const killed: string[] = [];
@@ -65,7 +65,7 @@ await runTask(task, {
 	sendTo,
 	alive: () => true,
 	notify: () => {},
-	spawnSliceWorker: async (_t, s) => ({ name: `${task.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } }),
+	spawnSliceWorker: async (_t, s) => ({ name: `${task.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } , registeredAt: null }),
 	killAgent: (a) => killed.push(a.name),
 });
 
@@ -91,7 +91,7 @@ assert.equal(killed.length, 2, "slice-агенты убиты");
 		sendTo,
 		alive: () => true,
 		notify: () => {},
-		spawnSliceWorker: async (_t, s) => ({ name: `${t2.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } }),
+		spawnSliceWorker: async (_t, s) => ({ name: `${t2.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } , registeredAt: null }),
 		killAgent: (a) => killed.push(a.name),
 	});
 	assert.equal(t2.stage, "done", `повтор fan-out: stage=${t2.stage}: ${t2.notes}`);
@@ -119,7 +119,7 @@ assert.equal(killed.length, 2, "slice-агенты убиты");
 		sendTo: sendTo3,
 		alive: (a) => a.role !== "worker", // и основной worker, и slice-агенты — мертвы
 		notify: () => {},
-		spawnSliceWorker: async (_t, s) => ({ name: `${t3.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } }),
+		spawnSliceWorker: async (_t, s) => ({ name: `${t3.id}/${s.name}`, role: "worker", surface: { kind: "rpc" } , registeredAt: null }),
 		killAgent: () => {},
 	});
 	assert.equal(t3.stage, "escalated", `провал слайса: stage=${t3.stage}`);

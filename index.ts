@@ -189,7 +189,7 @@ export default function commander(pi: ExtensionAPI) {
 			const sessionDir = path.join(task.dir, "sessions", sl.name);
 			fs.mkdirSync(sessionDir, { recursive: true });
 			rpcAgents.set(name, new RpcAgent({ cwd: wt, model, sessionDir }));
-			return { name, role: "worker" as const, surface: { kind: "rpc" as const, model } };
+			return { name, role: "worker" as const, surface: { kind: "rpc" as const, model }, registeredAt: null };
 		},
 		// только slice-агенты (имя «T-.../slice»); зарегистрированные не убиваем
 		killAgent: (a) => {
@@ -225,7 +225,7 @@ export default function commander(pi: ExtensionAPI) {
 			const prefix = `${t.id}/`;
 			return [...rpcAgents.entries()]
 				.filter(([n, r]) => n.startsWith(prefix) && r.alive)
-				.map(([n]) => ({ name: n, role: "worker" as const, surface: { kind: "rpc" as const } }));
+				.map(([n]) => ({ name: n, role: "worker" as const, surface: { kind: "rpc" as const }, registeredAt: null }));
 		}
 		if (t.stage === "judge") return [regAgent(cwd, t.agents?.planner), regAgent(cwd, t.agents?.judge)].filter((a): a is Agent => !!a); // planner ∥ judge
 		if (t.stage === "worker") return [regAgent(cwd, t.agents?.worker)].filter((a): a is Agent => !!a);
@@ -614,19 +614,20 @@ export default function commander(pi: ExtensionAPI) {
 				surface = { kind: "rpc", model: p.model, cwd: p.cwd ?? cwd };
 				try {
 					dropRpc(p.name);
-					ensureRpc({ name: p.name, role, surface }, cwd);
+					ensureRpc({ name: p.name, role, surface, registeredAt: null }, cwd);
 				} catch (e) {
 					return text(`Не удалось поднять rpc-процесс: ${(e as Error).message}. Проверь, что \`pi\` в PATH.`);
 				}
 			}
 			const reg = loadRegistry(cwd);
 			reg.agents = reg.agents.filter((a) => a.name !== p.name);
-			reg.agents.push({ name: p.name, role, surface });
+			const agent: Agent = { name: p.name, role, surface, registeredAt: new Date().toISOString() };
+			reg.agents.push(agent);
 			saveRegistry(cwd, reg);
 			// tmux-auto/split: bootstrap уже ушёл стартовым промптом панели, повторно не шлём
 			if (kind === "tmux") sendLine(p.pane!, boot);
 			else if (kind === "rpc") rpcAgents.get(p.name)?.prompt(boot);
-			return text(`Зарегистрирован: ${p.name} (${role}, ${surfaceStr({ name: p.name, role, surface })}). Bootstrap отправлен — проверь ответ «готов».`);
+			return text(`Зарегистрирован: ${p.name} (${role}, ${surfaceStr(agent)}). Bootstrap отправлен — проверь ответ «готов».`);
 		},
 		renderCall(args, theme) {
 			const surf = args.kind === "rpc" ? `rpc${args.model ? ` ${args.model}` : ""}` : args.pane ?? "";

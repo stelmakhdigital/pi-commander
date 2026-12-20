@@ -58,8 +58,8 @@ assert.ok(jbrief.includes("НЕ читаешь"), "judge brief: изоляция
 
 // watchdog markers: у decompose-планера должен быть артефакт (slices.json) —
 // без него nudge пишет «запиши результат этапа в undefined»
-const plrA: Agent = { name: "p", role: "planner", surface: { kind: "tmux", target: "%1" } };
-const jdA: Agent = { name: "j", role: "judge", surface: { kind: "tmux", target: "%2" } };
+const plrA: Agent = { name: "p", role: "planner", surface: { kind: "tmux", target: "%1" } , registeredAt: null };
+const jdA: Agent = { name: "j", role: "judge", surface: { kind: "tmux", target: "%2" } , registeredAt: null };
 assert.ok(markersFor({ ...task, mode: "sliced", round: 1 }, plrA)?.artifact?.endsWith("slices.json"), "markers: decompose → slices.json");
 assert.ok(markersFor({ ...task, round: 1 }, plrA)?.artifact?.endsWith("planner-decision.md"), "markers: planner → planner-decision.md");
 assert.ok(markersFor({ ...task, round: 1 }, jdA)?.artifact?.endsWith("judge-verdict.json"), "markers: judge → judge-verdict.json");
@@ -218,7 +218,7 @@ const wtask: TaskState = {
 };
 fs.writeFileSync(path.join(wdir, "state.json"), JSON.stringify(wtask));
 const wd = new Watchdog({ nuIdleMs: 0, nuIntervalMs: 0, hardIdleMs: 400, stageHardMs: 1e9, recentWindow: 5 });
-const wactor: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
+const wactor: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } , registeredAt: null };
 const sent: string[] = [];
 const noted: string[] = [];
 // хвост даёт rpc-актёр: watchdog не должен фильтровать по типу транспорта (решает хук)
@@ -332,9 +332,9 @@ assert.equal(sent4.length, 1, "ping-pong: то же содержимое — п�
 	const tailsTask: TaskState = { ...wtask, id: "T-tails", dir: wdirj, cwd: wdj };
 	fs.writeFileSync(path.join(wdirj, "state.json"), JSON.stringify(tailsTask));
 	const notedTails: string[] = [];
-	const aRpc: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } };
-	const aPanel: Agent = { name: "p1", role: "planner", surface: { kind: "tmux", target: "%9" } };
-	const aGone: Agent = { name: "j1", role: "judge", surface: { kind: "tmux", target: "%10" } };
+	const aRpc: Agent = { name: "w1", role: "worker", surface: { kind: "rpc" } , registeredAt: null };
+	const aPanel: Agent = { name: "p1", role: "planner", surface: { kind: "tmux", target: "%9" } , registeredAt: null };
+	const aGone: Agent = { name: "j1", role: "judge", surface: { kind: "tmux", target: "%10" } , registeredAt: null };
 	(wd as any).escalate(
 		tailsTask,
 		{
@@ -600,9 +600,9 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 		killAgent: () => {},
 	});
 	const reg3 = (w: string) => ({ agents: [
-		{ name: w, role: "worker" as const, surface: { kind: "tmux" as const, target: "%1" } },
-		{ name: "sp", role: "planner" as const, surface: { kind: "tmux" as const, target: "%2" } },
-		{ name: "sj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } },
+		{ name: w, role: "worker" as const, surface: { kind: "tmux" as const, target: "%1" } , registeredAt: null },
+		{ name: "sp", role: "planner" as const, surface: { kind: "tmux" as const, target: "%2" } , registeredAt: null },
+		{ name: "sj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } , registeredAt: null },
 	] });
 	saveRegistry(scwd, reg3("sw"));
 	// один агент на несколько ролей — отказ (planner ∥ judge смешали бы промпты в одной панели)
@@ -656,9 +656,9 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	// навсегда (queued считалась держателем) — очередь вставала молча
 	{
 		saveRegistry(scwd, { agents: [
-			{ name: "xw", role: "worker" as const, surface: { kind: "tmux" as const, target: "%1" } },
-			{ name: "xp", role: "planner" as const, surface: { kind: "tmux" as const, target: "%2" } },
-			{ name: "xj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } },
+			{ name: "xw", role: "worker" as const, surface: { kind: "tmux" as const, target: "%1" } , registeredAt: null },
+			{ name: "xp", role: "planner" as const, surface: { kind: "tmux" as const, target: "%2" } , registeredAt: null },
+			{ name: "xj", role: "judge" as const, surface: { kind: "tmux" as const, target: "%3" } , registeredAt: null },
 		] });
 		const mkQ = (id: string, at: string) => {
 			const dir = path.join(scwd, ".pi", "pipeline", id);
@@ -721,7 +721,7 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	const edir = path.join(ecwd, ".pi", "pipeline", "T-aerr");
 	fs.mkdirSync(path.join(edir, "round-1"), { recursive: true });
 	const etask: TaskState = { id: "T-aerr", dir: edir, base_head: null, cwd: ecwd, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w" }, started_at: "", stage_started_at: "" };
-	const eactor: Agent = { name: "w", role: "worker", surface: { kind: "rpc" } };
+	const eactor: Agent = { name: "w", role: "worker", surface: { kind: "rpc" } , registeredAt: null };
 	const edeps: LoopDeps = { agents: [eactor], sendTo: () => {}, alive: () => true, notify: () => {}, agentError: () => "provider: 429 rate limit" };
 	assert.equal((await withTimeout(waitForStage(etask, path.join(edir, "round-1"), edeps, eactor), 5000))?.reason, "agent-error", "waitForStage: ошибка агента = провал этапа");
 	// триггер — только отказ транспорта: response с success:false; пустой текст ошибки
