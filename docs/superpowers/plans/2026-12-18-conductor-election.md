@@ -59,6 +59,8 @@ assert.deepEqual(g1.tryHold(), { held: true, took: true, from: "fresh" });   // 
 assert.deepEqual(g1.tryHold(), { held: true, took: false });                 // держим — сердце обновляется, took нет
 assert.equal(readLock(proj).pid, 111);
 assert.notEqual(readLock(proj).at, atFirst);                                 // сердце свежее
+// запись атомарна: после записи в каталоге нет *.tmp-мусора, а в самом файле всегда полный JSON
+// шов read?: позволяет показать «создали, но перечитали чужой pid» -> наблюдатель, свой лок не затёрт
 const g2 = conductorGate({ root: proj, pid: 222, now: () => T, pidAlive: () => true });
 assert.deepEqual(g2.tryHold(), { held: false, took: false });                // чужой живой + свежее сердце — наблюдатель
 // мёртвый pid владельца -> захват: from "dead", held true
@@ -79,9 +81,11 @@ Expected: FAIL — «Cannot find module …/conductor.ts» или «conductorGat
 
 Файл-лок — JSON `{ pid, at }` (`at` — ISO). Алгоритм `tryHold()` — ровно по спеку, порядок проверок не менять:
 
-1. свой `pid` в файле → перезаписать `at`, `{ held: true, took: false }`;
-2. файла нет / не читается / нет числа `pid` → эксклюзивное создание (`flag: "wx"`, каталог создать заранее `mkdirSync(recursive: true)`), успех → `{ held: true, took: true, from: "fresh" }`, `EEXIST` → перечитать и продолжить с п.3;
-3. чужой `pid`: `live = pidAlive(pid) && now - Date.parse(at) <= HEARTBEAT_MS`; живый → `{ held: false, took: false }`; иначе (`dead` — pid мёртв, `stale` — сердце протухло) → `unlinkSync` + эксклюзивное создание + **сверка после записи** (перечитать: если чужой pid — `{ held: false, took: false }`, мы проиграли гонку и становимся наблюдателем до следующего тика).
+1. свой `pid` в файле **и** читаемое `at` → перезаписать `at`, `{ held: true, took: false }`;
+2. файла нет → эксклюзивное создание (`flag: "wx"`, каталог создать заранее `mkdirSync(recursive: true)`), успех → `{ held: true, took: true, from: "fresh" }`, `EEXIST` → перечитать и продолжить с п.3; файл есть, но `pid` не число или `at` не парсится → **не** зависать наблюдателем, а идти в п.3 как с протухшим (иначе побитый лок навсегда запирает проект — Review Focus это прямо запрещает);
+3. чужой `pid`: `live = pidAlive(pid) && now - Date.parse(at) <= HEARTBEAT_MS` (нечитаемое `at` = протухшее); живый → `{ held: false, took: false }`; иначе (`dead` — pid мёртв, `stale` — сердце протухло) → `unlinkSync` + эксклюзивное создание + **сверка после записи** (перечитать: если чужой pid — `{ held: false, took: false }`, мы проиграли гонку и становимся наблюдателем до следующего тика).
+
+Запись лока — **атомарно**: tmp-файл в том же каталоге + `renameSync` (свой `writeFileSync` — truncate+write, конкурентное чтение в окне truncation видит пустой файл и снимает лок с живого владельца; `atomicWrite` из `state.ts` сюда не тянуть — п. про импорты, две строки на месте). Тестовый шов для сверки после записи: опция `read?: (file: string) => string | null` (по умолчанию — `readFileSync` с глотанием ошибок), чтобы тест мог показать «мы создали, но перечитали чужой pid» без настоящего второго процесса.
 
 `owner()` — только чтение файла, побочных эффектов нет; битый/отсутствующий → `null`. `pidAlive` по умолчанию — `process.kill(pid, 0)` без `ESRCH` (= `EPERM` считать живым). Все fs-ошибки, кроме `EEXIST`/`ENOENT`, глотать: наблюдатель лучше, чем упавший conductor.
 
@@ -142,7 +146,7 @@ git commit -m "feat: панели и rpc-дети получают PI_CMDER_ROLE
 - [ ] **Step 6: Wiring в `index.ts`**
 
 - `const gate = agentSession() ? null : conductorGate({ root: projectRoot })` — при флаге локи нет вообще;
-- тело `setInterval` очереди (`index.ts:174`) обернуть в `tickAsConductor(gate, () => tickQueue(…), onTook)`; `onTook` вызывает обход зависших задач: `fresh` → прежний текст «conductor перезапустился во время задачи — перезапусти (состояние: state.json)», `dead`/`stale` → «conductor умер посреди задачи — перезапусти (состояние: state.json)»;
+- тело `setInterval` очереди (`index.ts:174`) обернуть в `tickAsConductor(gate, () => tickQueue(…), onTook)`; `onTook` вызывает обход зависших задач: `fresh` → прежний текст «conductor перезапустился во время задачи — перезапусти (состояние: state.json)», `dead`/`stale` → «conductor умер посреди задачи — перезапусти (состояние: state.json)». Исключение из `onTook` не должно убивать тик очереди (ревью Task 1): либо глотать его внутри `tickAsConductor`, либо оборачивать на сайте — и закрепить тестом, что `fn()` вызвана, когда `onTook` бросает.
 - **удалить** обход `findActiveTasks` из момента загрузки (`index.ts:146-149`) — он имеет смысл только тому, кто взял проект;
 - тело `wdTimer` (`index.ts:201`) — под то же держание через `gate.heldNow()` (ритм watchdog'а ≠ ритм очереди, второго `tryHold` не нужен: `heldNow()` берёт результат последнего тика очереди). Если очередь ещё ни разу не тикнула (`heldNow() === false`), watchdog не тикает — это правильно, держать проект начнёт очередь.
 
