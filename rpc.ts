@@ -39,6 +39,12 @@ export interface RpcAgentOptions {
 export const responseError = (rec: { type?: unknown; success?: unknown; error?: unknown }): string | null =>
 	rec.type === "response" && rec.success === false ? (rec.error as string) || "rpc error" : null;
 
+/** Окружение rpc-ребёнка: PI_CMDER_ROLE=agent — процесс поднят conductor'ом и на лок
+ *  проекта не претендует (спека «Право претендовать»). База по умолчанию — процессное
+ *  окружение целиком: spawn с env заменяет его полностью, PATH без базы не переживёт.
+ *  Экспортировано: тест дотягивается без запуска процесса. */
+export const rpcEnv = (base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => ({ ...base, PI_CMDER_ROLE: "agent" });
+
 export class RpcAgent {
 	alive = true;
 	/** Отказ транспорта (response success:false / процесс не запустился) — валит этап;
@@ -68,7 +74,7 @@ export class RpcAgent {
 		if (this.opts.resume) args.push("--continue");
 		if (this.opts.model) args.push("--model", this.opts.model);
 		this.startedAt = Date.now();
-		this.proc = spawn("pi", args, { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"] });
+		this.proc = spawn("pi", args, { cwd: this.opts.cwd, stdio: ["pipe", "pipe", "pipe"], env: rpcEnv() });
 		// после смерти ребёнка stream'ы дают асинхронный 'error' (EPIPE); без слушателя
 		// это uncaught exception, который роняет процесс conductor'а
 		for (const s of [this.proc.stdin, this.proc.stdout, this.proc.stderr]) s?.on("error", () => {});

@@ -34,6 +34,7 @@ import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentP
 import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
 import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
+import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
 
@@ -139,14 +140,44 @@ export default function commander(pi: ExtensionAPI) {
 	let projectRoot = process.cwd();
 	const rootOf = (cwd?: string): string => (projectRoot = cwd || projectRoot);
 
-	/** Задачи, застрявшие в активной стадии из-за рестарта conductor'а → честная
-	 *  эскалация с уведомлением (иначе пользователь о них узнаёт только из pipeline_status).
+	/** Право тикать: лок проекта (conductor.ts). Гейт строится лениво по текущему
+	 *  projectRoot — корень фиксируется только первым вызовом инструмента (rootOf), и
+	 *  conductor, запущенный из $HOME, обязан охранять лок того каталога, чью очередь
+	 *  крутит. При смене корня старый лок не освобождается — по спеку освобождения
+	 *  нет, сердце само протухнет. Поднятые процессы (панель, rpc-ребёнок,
+	 *  PI_CMDER_ROLE=agent) на лок не претендуют вовсе — ни очереди, ни watchdog'а. */
+	let gate: ConductorGate | null = null;
+	let gateRoot = "";
+	const gateFor = (root: string): ConductorGate | null => {
+		if (agentSession()) return null;
+		// нет .pi/pipeline — нечего возобновлять: лок и сердце в $HOME были бы вечным мусором.
+		// gateRoot сбрасываем, чтобы гейт построился заново, когда каталог появится.
+		if (!fs.existsSync(PIPELINE_DIR(root))) { gateRoot = ""; return null; }
+		if (gateRoot !== root) {
+			gateRoot = root;
+			gate = conductorGate({ root });
+		}
+		return gate;
+	};
+
+	/** Эскалация зависших задач — не при загрузке, а в момент взятия проекта:
+	 *  расширение грузится и в панелях, и в rpc-детях, и их стартовый обход хоронил
+	 *  живую задачу текстом «перезапустился»; при этом наследник мёртвого conductor'а
+	 *  обязан рассказать о задачах, оставшихся активными после его смерти.
 	 *  Обязательно через requestEscalation (.escalate-файл): крутящийся zombie-runTask
 	 *  старого инстанса смотрит именно на файл, stage он затёр бы следующим setStage. */
-	try {
-		for (const t of findActiveTasks(projectRoot))
-			escalateTask(t, "conductor перезапустился во время задачи — перезапусти (состояние: state.json)");
-	} catch {}
+	const escalateStale = (from: "fresh" | "dead" | "stale"): void => {
+		const reason = from === "fresh"
+			? "conductor перезапустился во время задачи — перезапусти (состояние: state.json)"
+			: "conductor умер посреди задачи — перезапусти (состояние: state.json)";
+		try {
+			for (const t of findActiveTasks(projectRoot)) {
+				// свои запущенные задачи ведёт runTask, эскалируем только чужие зависшие
+				if (launched.has(t.id)) continue;
+				escalateTask(t, reason);
+			}
+		} catch {}
+	};
 
 	/** Транспортный пул для планировщика/runTask: tmux + rpc-карта этой сессии. */
 	const pool: AgentPool = {
@@ -179,7 +210,11 @@ export default function commander(pi: ExtensionAPI) {
 
 	const launched = new Set<string>();
 
-	const queueTimer = setInterval(() => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), 3000);
+	const queueTimer = setInterval(() => {
+		// один инстанс на проект: тело тика — только под держанием лока (попытка — внутри tickAsConductor)
+		const g = gateFor(projectRoot);
+		if (g) tickAsConductor(g, () => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), escalateStale);
+	}, 3000);
 	queueTimer.unref();
 
 	/** Watchdog: зацикливание/простой агентов в активных этапах → nudge → авто-эскалация. */
@@ -199,6 +234,9 @@ export default function commander(pi: ExtensionAPI) {
 	const WD = wdConfig(); // пороги c учётом env PI_CMDER_*
 	const wd = new Watchdog();
 	const wdTimer = setInterval(() => {
+		// watchdog не наблюдает, пока этот инстанс не держит проект: heldNow — итог последнего
+		// tryHold, право появляется с первым тиком очереди (ритмы разные — второго tryHold не нужно)
+		if (!gateFor(projectRoot)?.heldNow()) return;
 		const cwd = projectRoot;
 		// tick — async: ошибка вне пер-задачной обёртки (напр. readdir .pi/pipeline) ушла бы
 		// как unhandled rejection из setInterval и уложила бы conductor вместе с rpc-детьми
@@ -604,10 +642,18 @@ export default function commander(pi: ExtensionAPI) {
 		async execute(_id, _p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
-			if (!reg.agents.length) return text("Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]");
+			// человек видит, кто держит проект, не гадая, из какого окна смотреть; pid — из файла, виден и мёртвый владелец до захвата
+			const lines: string[] = [];
+			const own = conductorOwner(cwd);
+			lines.push(!own
+				? "conductor: нет (очередь стоит — откройте сессию conductor'а)"
+				: own.pid === process.pid
+					? `conductor: ${own.pid} (эта сессия)`
+					: `conductor: ${own.pid} (не эта сессия — очередь отсюда не тикает)`);
+			if (!reg.agents.length) return text([...lines, "Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]"].join("\n"));
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
-			const lines = reg.agents.flatMap((a) => {
+			lines.push(...reg.agents.flatMap((a) => {
 				// одно снятие list-panes на актёра: снимок питает и шапку, и строку активности
 				// (раньше agentRows(..., false) звала paneState вторым разом). Шапка — через
 				// пробку probedSnap на этом же снимке (без второго вызова tmux): «✗ МЁРТВ»
@@ -621,7 +667,7 @@ export default function commander(pi: ExtensionAPI) {
 					// подагенты видны вне привязки к задаче; экран не снимаем — инструмент дёргают часто
 					...activityBlock(agentRows(cwd, a, Date.now(), false, snap)),
 				];
-			});
+			}));
 			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");
 			return text(lines.join("\n"));

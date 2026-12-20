@@ -5,12 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
-import { LineBuffer, responseError } from "../rpc.ts";
+import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
+import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -469,24 +470,28 @@ assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёр
 assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
 }
 
-// команда запуска панели: --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+// команда запуска панели: флаги детей conductor'а — PI_CMDER_ROLE=agent (на лок не
+// претендуют) + --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+assert.match(piPanelCmd({ boot: "привет" }), /^PI_CMDER_ROLE=agent pi /, "панель не претендует на лок");
+assert.equal(rpcEnv({ PATH: "/x" }).PI_CMDER_ROLE, "agent", "rpc-ребёнок — тоже");
+assert.equal(rpcEnv({ PI_CMDER_ROLE: "conductor" }).PI_CMDER_ROLE, "agent", "ребёнок перебивает унаследованное");
 assert.equal(
 	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
-	"pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
 	"панель: флаги до промпта, вложенные кавычки вырезаны",
 );
 // tmux исполняет команду через оболочку: путь каталога с пробелом без кавычек = бита панель
 assert.equal(
 	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions", boot: "b" }),
-	"pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
 	"панель: путь с пробелом в одинарных кавычках (кавычки из самого пути вырезаны)",
 );
 assert.equal(
 	piPanelCmd({ sessionDir: "/tmp/it's", boot: "b" }),
-	"pi --session-dir '/tmp/its' 'b'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/its' 'b'",
 	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
 );
-assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
+assert.equal(piPanelCmd({ boot: "b" }), "PI_CMDER_ROLE=agent pi 'b'", "панель: без sessionDir и yolo — только флаг да промпт");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.
@@ -734,6 +739,238 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	// (заодно добивает брошенную на stderr-гонке waitForStage — иначе она держала бы event loop)
 	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
 	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
+}
+
+// conductor: лок проекта с сердцем — право тикать ровно у одного инстанса
+{
+	const readLock = (root: string) => JSON.parse(fs.readFileSync(conductorLockFile(root), "utf8")) as { pid: number; at: string };
+	const writeLock = (root: string, s: string) => {
+		fs.mkdirSync(path.join(root, ".pi", "pipeline"), { recursive: true });
+		fs.writeFileSync(conductorLockFile(root), s);
+	};
+	const T = 1_700_000_000_000;
+	const TH = T + HEARTBEAT_MS + 1; // «сердце протухло»
+
+	assert.equal(conductorLockFile("/p"), path.join("/p", ".pi", "pipeline", "conductor.lock"), "conductor: путь лока");
+
+	// первый тик берёт проект, дальше — только обновление сердца без took
+	const proj = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	assert.equal(conductorOwner(proj), null, "conductor: нет лока — owner null");
+	const g1 = conductorGate({ root: proj, pid: 111, now: () => T, pidAlive: () => true });
+	assert.equal(g1.heldNow(), false, "conductor: до первого tryHold не держим");
+	assert.deepEqual(g1.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: первый тик берёт проект");
+	assert.equal(readLock(proj).pid, 111);
+	const atFirst = readLock(proj).at;
+	const g1b = conductorGate({ root: proj, pid: 111, now: () => T + 5_000, pidAlive: () => true });
+	assert.deepEqual(g1b.tryHold(), { held: true, took: false }, "conductor: держим — повторный тик без took");
+	assert.equal(readLock(proj).pid, 111);
+	assert.notEqual(readLock(proj).at, atFirst, "conductor: тик обновляет сердце");
+	assert.equal(g1b.heldNow(), true, "conductor: heldNow после взятия — true");
+
+	// чужой живой pid + свежее сердце — наблюдатель
+	const g2 = conductorGate({ root: proj, pid: 222, now: () => T + 5_000, pidAlive: () => true });
+	assert.deepEqual(g2.tryHold(), { held: false, took: false }, "conductor: чужой живой + свежее сердце — наблюдатель");
+	assert.equal(g2.heldNow(), false, "conductor: heldNow отражает последний tryHold");
+
+	// мёртвый pid владельца — захват в ближайшем тике
+	const g3 = conductorGate({ root: proj, pid: 333, now: () => T + 5_000, pidAlive: (p) => p !== 111 });
+	assert.deepEqual(g3.tryHold(), { held: true, took: true, from: "dead" }, "conductor: мёртвый pid — захват");
+	assert.equal(readLock(proj).pid, 333);
+
+	// владелец жив, но сердце протухло — захват по порогу; ровно на пороге — ещё жив
+	const g4 = conductorGate({ root: proj, pid: 444, now: () => TH + 5_000, pidAlive: () => true });
+	assert.deepEqual(g4.tryHold(), { held: true, took: true, from: "stale" }, "conductor: сердце протухло — захват");
+	const projB = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gA = conductorGate({ root: projB, pid: 111, now: () => T, pidAlive: () => true });
+	gA.tryHold();
+	const gEdge = conductorGate({ root: projB, pid: 222, now: () => T + HEARTBEAT_MS, pidAlive: () => true });
+	assert.deepEqual(gEdge.tryHold(), { held: false, took: false }, "conductor: ровно на пороге сердца — ещё жив");
+
+	// Одинокий conductor с протухшим своим локом: наследника нет, файл по-прежнему наш —
+	// отказ писать превращается в вечное наблюдение (очередь стоит). Протухшее своё сердце
+	// уходит в шаг 3: захват по stale (unlink + создание + сверка), файл — наш со свежим at.
+	{
+		const pFrozen = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pFrozen, JSON.stringify({ pid: 111, at: new Date(T).toISOString() }));
+		const gFrozen = conductorGate({ root: pFrozen, pid: 111, now: () => TH, pidAlive: () => true });
+		assert.deepEqual(gFrozen.tryHold(), { held: true, took: true, from: "stale" }, "conductor: протухшее собственное сердце — захват по stale, не вечное наблюдение");
+		assert.equal(readLock(pFrozen).pid, 111, "conductor: после stale-захвата своего лока pid — наш");
+		assert.equal(readLock(pFrozen).at, new Date(TH).toISOString(), "conductor: после stale-захвата сердце свежее и читается");
+		assert.deepEqual(gFrozen.tryHold(), { held: true, took: false }, "conductor: второй тик после stale-захвата — обычное сердце");
+		fs.rmSync(pFrozen, { recursive: true });
+	}
+
+	// скачок часов назад: своё `at` в будущем (now - own < 0) — сердце живое, обновляем как обычно
+	{
+		const pBack = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBack, JSON.stringify({ pid: 111, at: new Date(T + 60_000).toISOString() }));
+		const gBack = conductorGate({ root: pBack, pid: 111, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBack.tryHold(), { held: true, took: false }, "conductor: часы назад — сердце в будущем живое");
+		assert.equal(readLock(pBack).at, new Date(T).toISOString(), "conductor: часы назад — сердце обновлено");
+		fs.rmSync(pBack, { recursive: true });
+	}
+
+	// побитый лок и лок без pid: владелец не доказан — наблюдатель НЕ вечный, tryHold берёт проект
+	for (const broken of ["{ nope", JSON.stringify({ at: new Date(T).toISOString() }), ""]) {
+		const pBrk = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBrk, broken);
+		assert.equal(conductorOwner(pBrk), null, "conductor: побитый лок — owner null");
+		const gBrk = conductorGate({ root: pBrk, pid: 666, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBrk.tryHold(), { held: true, took: true, from: "dead" }, "conductor: побитый лок — берём проект");
+		assert.equal(readLock(pBrk).pid, 666);
+		fs.rmSync(pBrk, { recursive: true });
+	}
+	// нечисловой `at` при живом pid — сердце не читается = протухло, а не «жив»
+	{
+		const pBadAt = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		writeLock(pBadAt, JSON.stringify({ pid: 111, at: "не дата" }));
+		const gBadAt = conductorGate({ root: pBadAt, pid: 666, now: () => T, pidAlive: () => true });
+		assert.deepEqual(gBadAt.tryHold(), { held: true, took: true, from: "stale" }, "conductor: нечитаемое сердце — захват, не вечное наблюдение");
+		fs.rmSync(pBadAt, { recursive: true });
+	}
+
+	// каталога .pi/pipeline ещё нет (первый запуск) — tryHold не бросает и берёт проект
+	const projC = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gC = conductorGate({ root: projC, pid: 888, now: () => T, pidAlive: () => true });
+	assert.deepEqual(gC.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: нет каталога — берём без броска");
+	assert.ok(fs.existsSync(conductorLockFile(projC)), "conductor: лок создан в несуществующем каталоге");
+
+	// атомарная запись: после tryHold в каталоге локи не остаётся tmp-файлов,
+	// а читатель сразу видит полный объект (никогда не пустой файл посреди truncate)
+	{
+		const pAt = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gAt = conductorGate({ root: pAt, pid: 555, now: () => T, pidAlive: () => true });
+		gAt.tryHold();
+		assert.deepEqual(conductorOwner(pAt), { pid: 555, at: new Date(T).toISOString() }, "conductor: сразу после создания лок — полный объект");
+		gAt.tryHold(); // обновление сердца — тот же атомарный путь
+		const after = conductorOwner(pAt);
+		assert.equal(typeof after?.pid, "number", "conductor: после обновления сердца pid — число");
+		assert.equal(Number.isNaN(Date.parse(after?.at ?? "x")), false, "conductor: сердце после обновления парсится");
+		for (const f of fs.readdirSync(path.join(pAt, ".pi", "pipeline"))) {
+			assert.ok(!f.includes(".tmp"), `conductor: после tryHold в каталоге локи не остаётся tmp (${f})`);
+		}
+		fs.rmSync(pAt, { recursive: true });
+	}
+
+	// tmp по домовой конвенции `${file}.${pid}.tmp` и снимается перед записью: tmp, оставленный
+	// умершим между link и finally процессом, — hardlink живого лока, и запись по такому
+	// имени затрёт общий inode с действующим локом — ровно та гонка, что чинил атомарный путь.
+	{
+		const pOrph = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gOrph = conductorGate({ root: pOrph, pid: 555, now: () => T, pidAlive: () => true });
+		gOrph.tryHold();
+		const lock = conductorLockFile(pOrph);
+		fs.linkSync(lock, `${lock}.555.tmp`); // сирота от прошлой попытки этим же pid
+		assert.deepEqual(gOrph.tryHold(), { held: true, took: false }, "conductor: сердце обновляется и под осиротевшим tmp-линком");
+		assert.deepEqual(conductorOwner(pOrph), { pid: 555, at: new Date(T).toISOString() }, "conductor: лок после тика — полный объект с целым at");
+		for (const f of fs.readdirSync(path.join(pOrph, ".pi", "pipeline"))) {
+			assert.ok(!f.endsWith(".tmp"), `conductor: tmp-сирота снят — в каталоге локи не осталось ${f}`);
+		}
+		fs.rmSync(pOrph, { recursive: true });
+	}
+
+	// гонка двух воришек: проигравший сверяется после записи и становится наблюдателем.
+	// now() впрыскивает чужой лок в окно между нашим unlink и эксклюзивным созданием.
+	const projD = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gD = conductorGate({ root: projD, pid: 999, now: () => T, pidAlive: () => true });
+	gD.tryHold();
+	let nowCalls = 0;
+	const gThief = conductorGate({
+		root: projD, pid: 800, pidAlive: () => true,
+		// 2-й вызов now() — внутри takeover, между нашим unlink и созданием: в окно успевает вписаться чужой лок
+		now: () => { if (++nowCalls === 2) fs.writeFileSync(conductorLockFile(projD), JSON.stringify({ pid: 777, at: new Date(TH).toISOString() })); return TH; },
+	});
+	assert.deepEqual(gThief.tryHold(), { held: false, took: false }, "conductor: проиграли гонку — наблюдатель");
+	assert.equal(readLock(projD).pid, 777, "conductor: проигравший не затёр победителя");
+	assert.equal(gThief.heldNow(), false);
+	assert.deepEqual(gThief.tryHold(), { held: false, took: false }, "conductor: следующий тик видит живого владельца");
+
+	// Сверка после записи через шов read: создание удалось, но перечитывание показало
+	// чужого живого победителя — становимся наблюдателем и не трогает его файл.
+	// Подстановка на read — легальный момент гонки между нашей записью и сверкой
+	// (now/pidAlive вызываются до записи, через них это окно не поймать).
+	{
+		const pRead = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		let readCalls = 0;
+		const gRead = conductorGate({
+			root: pRead, pid: 800, now: () => T, pidAlive: (p) => p === 777,
+			read: () => {
+				++readCalls;
+				if (readCalls === 1) return { pid: 121, at: new Date(T).toISOString() }; // мёртвый владелец
+				// перечитывание после создания: в этот момент в лок вписался внешний победитель
+				if (readCalls === 2) fs.writeFileSync(conductorLockFile(pRead), JSON.stringify({ pid: 777, at: new Date(T).toISOString() }));
+				return { pid: 777, at: new Date(T).toISOString() }; // чужой живой pid
+			},
+		});
+		assert.deepEqual(gRead.tryHold(), { held: false, took: false }, "conductor: сверка после записи увидела чужой живой pid — наблюдатель");
+		assert.equal(gRead.heldNow(), false, "conductor: сверка после записи — не удержались");
+		assert.equal(readLock(pRead).pid, 777, "conductor: проигравший по сверке не затёр победителя");
+		assert.deepEqual(gRead.tryHold(), { held: false, took: false }, "conductor: следующий тик после сверки видит живого владельца");
+		assert.equal(readLock(pRead).pid, 777, "conductor: наблюдатель больше не пишет в лок");
+		fs.rmSync(pRead, { recursive: true });
+	}
+
+	// tickAsConductor: наблюдатель не дёргает fn; took вызывает onTook до fn
+	const projE = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	const gObs = conductorGate({ root: projE, pid: 111, now: () => T, pidAlive: () => true });
+	gObs.tryHold();
+	// watchdog тикает только у держателя: свежий гейт (ни одного tryHold) не даёт права
+	assert.equal(conductorGate({ root: projE, pid: 999, now: () => T, pidAlive: () => true }).heldNow(), false, "heldNow до первого tryHold");
+	const gWatch = conductorGate({ root: projE, pid: 222, now: () => T, pidAlive: () => true });
+	let fnCalls = 0;
+	assert.equal(tickAsConductor(gWatch, () => { fnCalls++; }), false, "conductor: наблюдатель — fn не вызвана");
+	assert.equal(fnCalls, 0);
+	const tookSeen: string[] = [];
+	const gNew = conductorGate({ root: projE, pid: 333, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => true });
+	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true, "conductor: захват — fn вызвана");
+	assert.deepEqual(tookSeen, ["stale"], "conductor: onTook получает источник захвата");
+	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true);
+	assert.deepEqual(tookSeen, ["stale"], "conductor: на удержании onTook не повторяется");
+	assert.equal(fnCalls, 2);
+	const gDead = conductorGate({ root: projE, pid: 444, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => false });
+	assert.equal(tickAsConductor(gDead, () => {}, (f) => { tookSeen.push(f); }), true);
+	assert.deepEqual(tookSeen, ["stale", "dead"], "conductor: onTook(\"dead\") при захвате мёртвого");
+
+	// исключение из onTook глотаем здесь, а не на сайте вызова: тик очереди обязан
+	// состояться и после провала стартовой эскалации (иначе уведомление калечит очередь)
+	{
+		const projT = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gBoom = conductorGate({ root: projT, pid: 321, now: () => T, pidAlive: () => true });
+		let fnBoom = 0;
+		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }, () => { throw new Error("эскалация упала"); }), true, "conductor: onTook бросил — тик всё равно состоялся");
+		assert.equal(fnBoom, 1, "conductor: fn вызвана, когда onTook бросает");
+		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }), true, "conductor: следующий тик жив");
+		assert.equal(fnBoom, 2);
+		fs.rmSync(projT, { recursive: true });
+	}
+
+	// owner() — только чтение, без побочных эффектов; agentSession — флаг поднятого процесса
+	// (в projE к этому моменту держатель — gDead после захвата мёртвого)
+	assert.deepEqual(gObs.owner(), { pid: 444, at: readLock(projE).at }, "conductor: owner() читает лок");
+	assert.deepEqual(conductorOwner(projE), gObs.owner());
+	const projF = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+	writeLock(projF, "{ nope");
+	assert.equal(conductorOwner(projF), null, "conductor: conductorOwner на битый лок — null");
+	assert.deepEqual(gObs.owner(), conductorOwner(projE), "conductor: gate.owner — она же conductorOwner");
+	const savedRole = process.env.PI_CMDER_ROLE;
+	try {
+		process.env.PI_CMDER_ROLE = "agent";
+		assert.equal(agentSession(), true, "conductor: PI_CMDER_ROLE=agent — поднятый процесс");
+		delete process.env.PI_CMDER_ROLE;
+		assert.equal(agentSession(), false, "conductor: без флага — обычная сессия");
+	} finally {
+		// вернуть env процесса: упавший assert не должен ронять flag на весь selfcheck
+		if (savedRole === undefined) delete process.env.PI_CMDER_ROLE;
+		else process.env.PI_CMDER_ROLE = savedRole;
+	}
+
+	fs.rmSync(proj, { recursive: true });
+	fs.rmSync(projB, { recursive: true });
+	fs.rmSync(projC, { recursive: true });
+	fs.rmSync(projD, { recursive: true });
+	fs.rmSync(projE, { recursive: true });
+	fs.rmSync(projF, { recursive: true });
+	console.log("conductor: OK");
 }
 
 console.log("selfcheck: OK");

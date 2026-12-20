@@ -198,4 +198,89 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	}
 }
 
+// Проект без .pi/pipeline: возобновлять нечего — фоновых тиков нет, инстанс не создаёт
+// ни каталога, ни лока (дефект: сессия, открытая из $HOME, на первом же тике писала
+// вечно бьющееся сердце в ~/.pi/pipeline/conductor.lock). Свой инстанс commander —
+// повторный import со query (обычный кэшируется); env не трогаем, роль — обычная.
+{
+	const rootlessSpec = "../index.ts?rootless=1";
+	const { default: commanderRootless } = (await import(rootlessSpec)) as { default: typeof import("../index.ts").default };
+	const toolsR = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commanderRootless({ registerTool: (t: { name: string }) => toolsR.set(t.name, t as never), on: () => {} } as never);
+	const cwdR = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-rootless-"));
+	const outR = async (name: string, p: object) => (await toolsR.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdR })).content[0].text;
+	// корень фиксируется вызовом инструмента — временным каталогом без .pi/pipeline
+	assert.match(await outR("pipeline_status", {}), /Задач нет\./, "rootless: инструменты отвечают как раньше");
+	assert.match(await outR("pipeline_agents", {}), /conductor: нет \(очередь стоит/, "rootless: владелец — никто");
+	await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
+	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline")), "rootless: тик не создал .pi/pipeline");
+	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline", "conductor.lock")), "rootless: лок не пишется без .pi/pipeline");
+}
+
+// Обычная сессия в живом проекте: первый тик берёт проект (лок с нашим pid) и эскалирует
+// чужую зависшую задачу — это единственное, что сообщает человеку о задачах, оставшихся
+// активными после смерти предыдущего conductor'а.
+{
+	const conductorSpec = "../index.ts?conductor=1";
+	const { default: commanderConductor } = (await import(conductorSpec)) as { default: typeof import("../index.ts").default };
+	const toolsC = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commanderConductor({ registerTool: (t: { name: string }) => toolsC.set(t.name, t as never), on: () => {} } as never);
+	const cwdC = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-conductor-"));
+	const outC = async (name: string, p: object) => (await toolsC.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdC })).content[0].text;
+	const dir = path.join(cwdC, ".pi", "pipeline", "T-stale");
+	fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+	const at = new Date(Date.now() - 120_000).toISOString();
+	const stale: TaskState = { id: "T-stale", dir, base_head: null, cwd: cwdC, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at };
+	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(stale));
+	assert.match(await outC("pipeline_status", { id: "T-stale" }), /stage=worker/, "conductor: корень зафиксирован вызовом инструмента");
+	await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
+	assert.equal(readState(cwdC, "T-stale")?.stage, "escalated", "conductor: взятие проекта эскалировало зависшую задачу");
+	assert.ok(fs.existsSync(path.join(dir, ".escalate")), "conductor: .escalate-файл записан (zombie-runTask смотрит на него)");
+	const lock = JSON.parse(fs.readFileSync(path.join(cwdC, ".pi", "pipeline", "conductor.lock"), "utf8"));
+	assert.equal(lock.pid, process.pid, "conductor: лок принадлежит этой сессии");
+	// человек видит держателя проекта в выводе, не гадая, из какого окна смотреть
+	assert.match(await outC("pipeline_agents", {}), new RegExp(`conductor: ${process.pid} \\(эта сессия\\)`), "conductor: строка владельца в pipeline_agents");
+}
+
+// Ниже — последний блок файла: после снятия PI_CMDER_ROLE в finally его инстанс стал бы обычным претендентом на лок, но к этому моменту процесса уже нет.
+// Поднятая панель (PI_CMDER_ROLE=agent): расширение грузится, инструменты отвечают
+// как раньше, но инстанс никогда не становится conductor'ом — очередь не тикает и
+// лок не пишется, даже когда лок пуст и в проекте есть активная задача (тот самый
+// дефект: панель хоронит живую задачу стартовым обходом). Свой инстанс commander —
+// повторный import со query (обычный кэшируется), env выставлен до создания.
+{
+	const savedRole = process.env.PI_CMDER_ROLE;
+	process.env.PI_CMDER_ROLE = "agent";
+	try {
+		// specifier в переменной: TS не резолвит query-пути, а jiti/ESMS кэшируют по полному specifier —
+		// обычный import("../index.ts") вернулся бы из кэша первым инстансом
+		const agentSpec = "../index.ts?agent=1";
+		const { default: commanderAgent } = (await import(agentSpec)) as { default: typeof import("../index.ts").default };
+		const toolsA = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+		commanderAgent({ registerTool: (t: { name: string }) => toolsA.set(t.name, t as never), on: () => {} } as never);
+		assert.ok(toolsA.has("pipeline_agents") && toolsA.has("pipeline_run"), "agent: инструменты зарегистрированы");
+		const cwdA = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-agent-"));
+		const outA = async (name: string, p: object) => (await toolsA.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdA })).content[0].text;
+		// живой проект: активная задача + корень фиксирован вызовом инструмента —
+		// тик этого инстанса обязан пройти мимо и очереди, и эскалации
+		const dir = path.join(cwdA, ".pi", "pipeline", "T-live");
+		fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+		const at = new Date(Date.now() - 120_000).toISOString();
+		const live: TaskState = { id: "T-live", dir, base_head: null, cwd: cwdA, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at };
+		fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(live));
+		assert.match(await outA("pipeline_status", { id: "T-live" }), /stage=worker/, "agent: инструменты видят мир как раньше");
+		await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
+		assert.equal(readState(cwdA, "T-live")?.stage, "worker", "agent: активная задача не эскалирована чужим тиком");
+		assert.ok(!fs.existsSync(path.join(cwdA, ".pi", "pipeline", "conductor.lock")), "agent: лок проекта не пишется");
+		// чужой владелец в файле -> строка обязана сказать правду, а не «эта сессия»
+		fs.writeFileSync(path.join(cwdA, ".pi", "pipeline", "conductor.lock"), JSON.stringify({ pid: 999999, at: new Date().toISOString() }));
+		assert.match(await outA("pipeline_agents", {}), /conductor: 999999 \(не эта сессия/, "agent: чужой владелец назван чужим");
+		// строка есть и не обещает тиканье очереди отсюда (лок не написан — «нет», чужой — «не эта сессия»)
+		assert.match(await outA("pipeline_agents", {}), /conductor: .*(не эта сессия|нет)/, "agent: pipeline_agents не обещает тиканье отсюда");
+	} finally {
+		if (savedRole === undefined) delete process.env.PI_CMDER_ROLE;
+		else process.env.PI_CMDER_ROLE = savedRole;
+	}
+}
+
 console.log("tools: OK");
