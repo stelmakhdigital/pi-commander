@@ -271,6 +271,9 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 		await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
 		assert.equal(readState(cwdA, "T-live")?.stage, "worker", "agent: активная задача не эскалирована чужим тиком");
 		assert.ok(!fs.existsSync(path.join(cwdA, ".pi", "pipeline", "conductor.lock")), "agent: лок проекта не пишется");
+		// чужой владелец в файле -> строка обязана сказать правду, а не «эта сессия»
+		fs.writeFileSync(path.join(cwdA, ".pi", "pipeline", "conductor.lock"), JSON.stringify({ pid: 999999, at: new Date().toISOString() }));
+		assert.match(await outA("pipeline_agents", {}), /conductor: 999999 \(не эта сессия/, "agent: чужой владелец назван чужим");
 		// строка есть и не обещает тиканье очереди отсюда (лок не написан — «нет», чужой — «не эта сессия»)
 		assert.match(await outA("pipeline_agents", {}), /conductor: .*(не эта сессия|нет)/, "agent: pipeline_agents не обещает тиканье отсюда");
 	} finally {
