@@ -16,7 +16,7 @@ export interface OrphanRow { name: string; pane: string }
 export function orphanRows(
 	nowMs: number,
 	panes: Map<string, PaneInfo>,
-	agents: { name: string; surface: { kind: string; target: string }; registeredAt: string | null }[],
+	agents: { name: string; surface: { kind: string; target?: string }; registeredAt: string | null }[],
 	selfPane: string,
 	graceMs: number = PANEL_GRACE_MS,
 ): OrphanRow[] {

@@ -31,7 +31,8 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
+import { orphanRows } from "./orphans.ts";
 import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
@@ -264,6 +265,16 @@ export default function commander(pi: ExtensionAPI) {
 			// capturePane не бросает: панель не снялась — эскалация уходит без хвоста
 			paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
+		// сироты среди панелей реестра: только под держанием лока, capture — только в момент закрытия
+		try {
+			for (const r of orphanRows(Date.now(), listPanes(), loadRegistry(cwd).agents, process.env.TMUX_PANE ?? "")) {
+				const tail = formatPaneTail(capturePane(r.pane));
+				notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел · ${tail}`);
+				try { killPane(r.pane); } catch { /* панели уже нет — пусть чистит pipeline_remove */ }
+			}
+		} catch (e) {
+			notify(`[commander] свип панелей-сирот: тик сломался — ${(e as Error)?.message ?? e}`);
+		}
 	}, WD.tickMs);
 	wdTimer.unref();
 
