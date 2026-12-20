@@ -12,7 +12,8 @@ import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
-import { orphanRows, PANEL_GRACE_MS, type OrphanRow } from "../orphans.ts";
+import { orphanRows, PANEL_GRACE_MS, PANEL_SWEEP_MAX_CLOSES, type OrphanRow } from "../orphans.ts";
+import { sweepOrphanRows } from "../index.ts";
 import type { PaneInfo } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
@@ -1026,6 +1027,47 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert(parsePanes("%1|0|zsh||1|1|1\n%2|0|zsh|abc|1|1|1|0\n%3|0|zsh||1|1|1|0\n").size === 0, "parsePanes: без верифицируемого возраста панель отсеивается");
 	assert(parsePanes("can't find session\n").size === 0 && parsePanes("").size === 0, "parsePanes: мусор и пусто — пустая карта");
 	assert(PANE_SNAPSHOT_FMT.includes("#{session_created}") && PANE_SNAPSHOT_FMT.includes("#{pane_created}"), "формат снимка запрашивает оба возрасных поля");
+}
+
+// orphans: квота закрытий за тик (capture-pane + kill-pane — синхронные, пачка вешает UI)
+{
+	const now = Date.now();
+	const old = new Date(now - PANEL_GRACE_MS - 1000).toISOString();
+	const oldSec = Math.floor(Date.parse(old) / 1000);
+	const agentRow = (name: string, pane: string) => ({ name, surface: { kind: "tmux", target: pane }, registeredAt: old });
+	const panes = new Map<string, PaneInfo>();
+	const agents = [];
+	for (let i = 1; i <= 7; i++) {
+		panes.set(`%${i}`, { dead: false, cmd: "zsh", createdSec: oldSec - 10, watched: false });
+		agents.push(agentRow(`w${i}`, `%${i}`));
+	}
+	const rows = orphanRows(now, panes, agents, "%self", () => true);
+	assert(rows.length === PANEL_SWEEP_MAX_CLOSES, `orphans: квота — из 7 сирот отдано ${rows.length}, ожидалось ${PANEL_SWEEP_MAX_CLOSES}`);
+	assert(rows.length < agents.length, "orphans: остаток не поехал в этот тик");
+}
+
+// sweepOrphanRows: проводка свипа (в тике без живого tmux не проверить — проверяем тело отдельно)
+{
+	const notes: string[] = [], kills: string[] = [], order: string[] = [];
+	sweepOrphanRows([{ name: "w", pane: "%1", ageMs: 700_000 }], {
+		tail: (p) => { order.push(`tail:${p}`); return "первая | вторая"; },
+		notify: (t) => notes.push(t),
+		kill: (p) => { order.push(`kill:${p}`); kills.push(p); },
+	});
+	assert.deepEqual(kills, ["%1"], "sweep: панель убита");
+	assert.deepEqual(order, ["tail:%1", "kill:%1"], "sweep: экран снят ДО killPane — после убийства экрана не будет");
+	assert(notes[0] === "[commander] закрыл панель %1 (w): pi вышел 12 мин назад · первая | вторая", `sweep: текст уведомления — ${notes[0]}`);
+	// меньше минуты — всё равно «1 мин назад», а не «0 мин назад»
+	const notes2: string[] = [];
+	sweepOrphanRows([{ name: "w", pane: "%2", ageMs: 1000 }], { tail: () => "", notify: (t) => notes2.push(t), kill: () => {} });
+	assert(notes2[0]!.includes("pi вышел 1 мин назад"), "sweep: округление возраста вверх до минуты");
+	// панели уже нет (kill бросает) — свип не тонет и добирает остальные строки
+	const kills3: string[] = [];
+	sweepOrphanRows([{ name: "a", pane: "%3", ageMs: 700_000 }, { name: "b", pane: "%4", ageMs: 700_000 }], {
+		tail: () => "", notify: () => {},
+		kill: (p) => { if (p === "%3") throw new Error("no such pane"); kills3.push(p); },
+	});
+	assert.deepEqual(kills3, ["%4"], "sweep: ошибка killPane на одной панели не останавливает свип");
 }
 
 console.log("selfcheck: OK");

@@ -32,12 +32,26 @@ import {
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
 import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
-import { orphanRows } from "./orphans.ts";
+import { orphanRows, type OrphanRow } from "./orphans.ts";
 import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
+
+/**
+ * Один свип панелей-сирот: хвост экрана → уведомление → killPane. Вынесено из тела wdTimer,
+ * чтобы порядок «сначала экран, потом убить», текст уведомления и терпимость к «панели уже
+ * нет» были под тестом: в самом тике это не проверить без живого tmux и держания лока.
+ * Ошибку killPane глотаем — строку реестра добирает pipeline_remove.
+ */
+export function sweepOrphanRows(rows: OrphanRow[], d: { tail: (pane: string) => string; notify: (t: string) => void; kill: (pane: string) => void }): void {
+	for (const r of rows) {
+		const tail = d.tail(r.pane);
+		d.notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел ${Math.max(1, Math.round(r.ageMs / 60_000))} мин назад · ${tail}`);
+		try { d.kill(r.pane); } catch { /* панели уже нет — пусть чистит pipeline_remove */ }
+	}
+}
 
 export default function commander(pi: ExtensionAPI) {
 	const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: undefined });
@@ -267,11 +281,7 @@ export default function commander(pi: ExtensionAPI) {
 		}).catch((e) => notify(`[commander] watchdog: тик сломался — ${(e as Error)?.message ?? e}`));
 		// сироты среди панелей реестра: только под держанием лока, capture — только в момент закрытия
 		try {
-			for (const r of orphanRows(Date.now(), listPanes(), loadRegistry(cwd).agents, process.env.TMUX_PANE ?? "", (name) => fs.existsSync(panelSessionDir(cwd, name)))) {
-				const tail = formatPaneTail(capturePane(r.pane));
-				notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел ${Math.max(1, Math.round(r.ageMs / 60_000))} мин назад · ${tail}`);
-				try { killPane(r.pane); } catch { /* панели уже нет — пусть чистит pipeline_remove */ }
-			}
+			sweepOrphanRows(orphanRows(Date.now(), listPanes(), loadRegistry(cwd).agents, process.env.TMUX_PANE ?? "", (name) => fs.existsSync(panelSessionDir(cwd, name))), { tail: (pane) => formatPaneTail(capturePane(pane)), notify, kill: killPane });
 		} catch (e) {
 			notify(`[commander] свип панелей-сирот: тик сломался — ${(e as Error)?.message ?? e}`);
 		}

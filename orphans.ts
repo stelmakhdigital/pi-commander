@@ -4,6 +4,11 @@ import { paneLooksAlive, type PaneInfo } from "./tmux.ts";
 /** Панель из реестра закрываем, только если запись старше этого срока: меньше — агент ещё стартует. */
 export const PANEL_GRACE_MS = 600_000;
 
+/** Не больше N закрытий за один тик: capture-pane и kill-pane — синхронные execFileSync,
+ *  двадцать сирот подряд это ~60 процессов и замороженный UI на секунды. Остаток — в
+ *  следующий тик (wdTimer), он ближний. */
+export const PANEL_SWEEP_MAX_CLOSES = 5;
+
 export interface OrphanRow { name: string; pane: string; ageMs: number }
 
 /**
@@ -15,6 +20,7 @@ export interface OrphanRow { name: string; pane: string; ageMs: number }
  * И чужие панели (не conductor их поднимал) — не закрываем никогда.
  * Панель, в которую смотрят (прикреплённый клиент + активное окно + активная панель),
  * не закрываем — уважение к живому человеку перед монитором; уйдёт — закроем в следующий свип.
+ * Больше PANEL_SWEEP_MAX_CLOSES за вызов не отдаём: закрытие — два синхронных tmux-вызова.
  */
 export function orphanRows(
 	nowMs: number,
@@ -39,6 +45,7 @@ export function orphanRows(
 		if (p.watched) continue; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
 		if (p.createdSec > Math.floor(regMs / 1000) + 2) continue; // допуск округления tmux до секунды
 		if (paneLooksAlive(p.dead, p.cmd)) continue;
+		if (out.length >= PANEL_SWEEP_MAX_CLOSES) break; // остаток доберёт следующий тик
 		out.push({ name: a.name, pane, ageMs: nowMs - regMs });
 	}
 	return out;
