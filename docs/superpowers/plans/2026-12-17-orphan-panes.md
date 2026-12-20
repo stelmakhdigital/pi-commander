@@ -19,6 +19,15 @@
 - Grace подагента — **120 с** (`ORPHAN_GRACE_MS = 120_000`), панели из реестра — **600 с** (`PANEL_GRACE_MS = 600_000`). В env не выносим.
 - Молча закрывать нельзя: перед `kill-pane` — хвост экрана в уведомление (формат `formatPaneTail`), упал capture — уведомление уходит без хвоста, но не молчит.
 - `capture-pane` в регулярных тиках запрещён: один `list-panes -a -F` на свип, `capture-pane` — только в момент закрытия.
+- **Pane id переиспользуются, возраст панели — нет.** После перезапуска tmux-сервера адреса `%N`
+  начинаются с `%0`, а след на диске и запись в реестре переживают рестарт: вчерашний след `%19`
+  сегодня может указать на свежую чужую панель-оболочку (проверено на живом примере — панели этого
+  проекта переехали с `%939` на `%19`). Кандидат на закрытие обязан быть **не моложе** своей метки:
+  `pane_created <= mtime следа` (для реестра — `<= registeredAt`), с допуском в 2 с на округление до
+  секунды. Панель новее метки — не наша: след молча удаляем, реестровую запись не трогаем вовсе
+  (её владелец перерегистрирует сам). Механизм один, на оба репозитория: `#{pane_created}` добавляется
+  в единственный `list-panes -a -F`; формат следа и схема реестра не меняются, pid сервера писать
+  не нужно (тот же смысл, но правка формата и лишних вызов).
 - Никогда не закрываем: свою панель (`$TMUX_PANE`), панель с живым pi, панель без нашего следа, панель моложе grace, чужой терминал.
 - `npm test` (pi-commander) и `node test/subagents.test.mjs` (pi-extensions) проходят без живого tmux: критерий сироты — чистая функция над снимком панелей.
 - Русские строки, стиль репо, таб-отступы. Новых зависимостей нет.
@@ -74,7 +83,7 @@ git commit -m "оркестратор: панель подагента подн�
 - Consumes: `r.activityFile` (уже есть: `<artifacts>/<parentId>/<slug>-<id>.activity.json`), `surface.target` (pane id, известен после `createSurface`).
 - Produces: `paneRecordFile(activityFile: string): string` — `<тот же путь>.pane` (то есть `…<slug>-<id>.pane`); в файле одна строка — pane id; `writePaneRecord(r)`, `dropPaneRecord(r)`.
 
-- [ ] **Step 1: Падающий тест** в `test/subagents.test.mjs` (рядом с `buildLaunchScript`-checks, свой `mkdtempSync`): `paneRecordFile("/tmp/x/repro-a1.activity.json")` === `"/tmp/x/repro-a1.pane"`; запись/чтение через `writePaneRecord`/`existsSync`; повторная запись перезаписывает; `dropPaneRecord` удаляет и не бросает, если файла нет.
+- [x] **Step 1: Падающий тест** в `test/subagents.test.mjs` (рядом с `buildLaunchScript`-checks, свой `mkdtempSync`): `paneRecordFile("/tmp/x/repro-a1.activity.json")` === `"/tmp/x/repro-a1.pane"`; запись/чтение через `writePaneRecord`/`existsSync`; повторная запись перезаписывает; `dropPaneRecord` удаляет и не бросает, если файла нет.
 
 ```js
 await check("pane record путь и цикл", () => {
@@ -88,13 +97,13 @@ await check("pane record путь и цикл", () => {
 });
 ```
 
-- [ ] **Step 2: Убедиться, что тест падает** (`Cannot read/write undefined` или `paneRecordFile is not exported`).
+- [x] **Step 2: Убедиться, что тест падает** (`Cannot read/write undefined` или `paneRecordFile is not exported`).
 
-- [ ] **Step 3: Реализовать** три экспорта в `index.ts`; запись — сразу после успешного `createSurface` (панель есть, pi ещё не стартовал: след должен существовать и для «pi не поднялся»), удаление — там, где уже зовётся `ensureBackend().close(...)` (`index.ts:325,791,992,1228`). Ошибки записи/удаления глотать: след — удобство, а не условие жизни ребёнка.
+- [x] **Step 3: Реализовать** три экспорта в `index.ts`; запись — сразу после успешного `createSurface` (панель есть, pi ещё не стартовал: след должен существовать и для «pi не поднялся»), удаление — там, где уже зовётся `ensureBackend().close(...)` (`index.ts:325,791,992,1228`). Ошибки записи/удаления глотать: след — удобство, а не условие жизни ребёнка.
 
-- [ ] **Step 4: `node test/subagents.test.mjs` → PASS** (остальные проверки файла не сломаны), затем `npm test` в PI_EXT целиком.
+- [x] **Step 4: `node test/subagents.test.mjs` → PASS** (остальные проверки файла не сломаны), затем `npm test` в PI_EXT целиком.
 
-- [ ] **Step 5: Коммит** `subagents: след панели (pane id) рядом со снапшотом активности`
+- [x] **Step 5: Коммит** `subagents: след панели (pane id) рядом со снапшотом активности`
 
 ---
 
@@ -107,6 +116,15 @@ await check("pane record путь и цикл", () => {
 **Interfaces:**
 - Consumes: `paneRecordFile`, `readSnapshot` (уже), `ensureBackend().close`, `createTmuxBackend().captureTail`.
 - Produces: `orphanCandidate(o: { paneId: string; ageMs: number; now: number; panes: Map<string, { dead: boolean; cmd: string }>; selfPane: string; graceMs: number }): boolean`; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, now, graceMs, close: (paneId, tail) => void): string[]` (возвращает закрытые pane id).
+
+- [ ] **Step 0: Мелочь из ревью Task 1 + эпоха сервера.** (а) `dropPaneRecord` сейчас вызывается
+  безусловно после `close` (`index.ts:327,823,1025,1264`) — если `kill-pane` упал не по «панели нет»,
+  живая панель остаётся без следа и уборщик её не увидит; правка: убирать след только когда close
+  подтвердил смерть панели (или панели действительно нет в списке), иначе след оставляем — он и есть
+  материал для уборщика. (б) Формат следа НЕ меняем (одна строка — pane id); защитой от переиспользования
+  id служит возраст панели (Global Constraints, «pane id переиспользуются») — его проверяет Task 2
+  при свипе и Task 3 в критерии сироты. Сюда пункт нужен только как напоминание: не пытайтесь
+  «починить» след записью pid сервера.
 
 - [ ] **Step 1: Падающий тест** — чистый критерий на снимке, tmux не нужен:
 
