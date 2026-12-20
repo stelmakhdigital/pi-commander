@@ -12,12 +12,14 @@ export interface OrphanRow { name: string; pane: string }
  * (её уже нет — чистит pipeline_remove), и панели МОЛОЖЕ записи: после рестарта tmux-сервера
  * адреса %N начинаются с %0, и под старой записью может сидеть свежая чужая панель.
  * Всё, что paneLooksAlive считает живым (pi, vim, node), — не наша сирота.
+ * И чужие панели (не conductor их поднимал) — не закрываем никогда.
  */
 export function orphanRows(
 	nowMs: number,
 	panes: Map<string, PaneInfo>,
 	agents: { name: string; surface: { kind: string; target?: string }; registeredAt: string | null }[],
 	selfPane: string,
+	isOurs: (name: string) => boolean,
 	graceMs: number = PANEL_GRACE_MS,
 ): OrphanRow[] {
 	const out: OrphanRow[] = [];
@@ -25,6 +27,9 @@ export function orphanRows(
 		if (!a.surface.kind.startsWith("tmux")) continue;
 		const pane = a.surface.target;
 		if (!pane || pane === selfPane || !a.registeredAt) continue;
+		// Происхождение: pane conductor'а от чужой отличается наличием каталога сессий
+		// (panelSessionDir, см. index.ts:255) — kind="tmux" одинаков у обоих, на него не смотреть.
+		if (!isOurs(a.name)) continue;
 		const regMs = Date.parse(a.registeredAt);
 		if (!Number.isFinite(regMs) || nowMs - regMs < graceMs) continue;
 		const p = panes.get(pane);
