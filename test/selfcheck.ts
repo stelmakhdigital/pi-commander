@@ -786,6 +786,20 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	const gEdge = conductorGate({ root: projB, pid: 222, now: () => T + HEARTBEAT_MS, pidAlive: () => true });
 	assert.deepEqual(gEdge.tryHold(), { held: false, took: false }, "conductor: ровно на пороге сердца — ещё жив");
 
+	// зависший conductor не возвращает себе лок вслепую: свой pid в локе, но собственное
+	// сердце протухло — по порогу нас уже мог выбить законный наследник. Лок написан напрямую
+	// нашим pid; tryHold обязан отдать тик и НЕ тронуть файл (ни pid, ни at).
+	{
+		const pFrozen = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const frozen = JSON.stringify({ pid: 111, at: new Date(T).toISOString() });
+		writeLock(pFrozen, frozen);
+		const gFrozen = conductorGate({ root: pFrozen, pid: 111, now: () => TH, pidAlive: () => true });
+		assert.deepEqual(gFrozen.tryHold(), { held: false, took: false }, "conductor: протухшее собственное сердце — тик отдаём");
+		assert.equal(gFrozen.heldNow(), false, "conductor: протухшее собственное сердце — не держим");
+		assert.equal(fs.readFileSync(conductorLockFile(pFrozen), "utf8"), frozen, "conductor: протухший лок не тронут (ни at, ни pid)");
+		fs.rmSync(pFrozen, { recursive: true });
+	}
+
 	// побитый лок и лок без pid: владелец не доказан — наблюдатель НЕ вечный, tryHold берёт проект
 	for (const broken of ["{ nope", JSON.stringify({ at: new Date(T).toISOString() }), ""]) {
 		const pBrk = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));

@@ -106,8 +106,13 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 
 	const tryHold = (): Hold => {
 		const raw = read(file);
-		// 1. свой pid — обновить сердце; лок всё ещё наш, даже если сердце успело протухнуть
+		// 1. свой pid — обновить сердце, пока оно живое; протухшее — шаг назад (см. ниже)
 		if (raw?.pid === pid && typeof raw.at === "string") {
+			// Собственное сердце протухло => нас уже мог выбить законный наследник (см. спеку:
+			// «зависшего выбивает порог сердца»). Не затираем его лок слепым replace — шаг назад,
+			// следующий тик увидит правду о владельце.
+			const own = Date.parse(raw.at);
+			if (Number.isFinite(own) && now() - own > HEARTBEAT_MS) return observe();
 			if (!writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "replace")) {
 				return observe(); // сердце не записано — завтра (точнее, через тик) нас могут выбить; не дёргаем очередь вслепую
 			}
