@@ -114,6 +114,17 @@ git commit -m "feat: conductor.ts — лок проекта с сердцем и
 - Consumes: `conductorGate`, `tickAsConductor`, `agentSession`, `conductorLockFile` (Task 1).
 - Produces: `piPanelCmd` добавляет в команду префикс `PI_CMDER_ROLE=agent`; `rpcEnv(base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv` в `rpc.ts` — `{ ...base, PI_CMDER_ROLE: "agent" }`, используется в `spawnProc`.
 
+- [ ] **Step 0: Убрать две мелочи из ревью Task 1 (тот же файл)**
+
+Re-view волны нашёл: имя tmp не совпадает с домовой конвенцией (`state.ts:115` — `${file}.${pid}.tmp`, watchdog фильтрует по суффиксу), а осиротевший tmp — hardlink на живой лок: если процесс умер между `linkSync` и `finally`, первый же heartbeat этого же pid сделает `writeFileSync(tmp)` и затрёт **общий inode** с действующим локом — ровно та гонка, которую фикс закрывал.
+
+Правка в `conductor.ts`: tmp назвать `${file}.${pid}.tmp` и перед записью tmp безусловно выполнить `fs.unlinkSync(tmp)` (с `ENOENT` проглотить). Имя оставляем детерминированным — уникальные суффиксы копили бы мусор по одному файлу на попытку, а снятие link перед записью решает проблему общего inode без накопления.
+
+Тест (в `test/selfcheck.ts`, рядом с блоком `conductor:`): собрать лок, сделать ему hardlink с именем `${lock}.${pid}.tmp`, вызвать `tryHold()` тем же pid (путь обновления сердца) → `conductorOwner` обязана вернуть полный объект с целым `at`, а в каталоге не остаться `.tmp`-файлов. До правки тест краснеет (truncate общего inode даёт пустой лок).
+
+Коммит: `fix: tmp лока conductor'а — домовое имя и снятие link перед записью`
+
+
 - [ ] **Step 1: Падающие тесты на флаг детей**
 
 В `test/selfcheck.ts` (рядом с существующим блоком `piPanelCmd`):
