@@ -234,8 +234,8 @@ export default function commander(pi: ExtensionAPI) {
 	const WD = wdConfig(); // пороги c учётом env PI_CMDER_*
 	const wd = new Watchdog();
 	const wdTimer = setInterval(() => {
-		// watchdog тикает по держанию с последнего тика очереди (heldNow): ритмы разные,
-		// но второго tryHold не нужно — а пока очередь проект не взяла, watchdog стоит вместе с ней
+		// watchdog не наблюдает, пока этот инстанс не держит проект: heldNow — итог последнего
+		// tryHold, право появляется с первым тиком очереди (ритмы разные — второго tryHold не нужно)
 		if (!gateFor(projectRoot)?.heldNow()) return;
 		const cwd = projectRoot;
 		// tick — async: ошибка вне пер-задачной обёртки (напр. readdir .pi/pipeline) ушла бы

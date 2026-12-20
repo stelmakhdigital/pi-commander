@@ -890,6 +890,8 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	const projE = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
 	const gObs = conductorGate({ root: projE, pid: 111, now: () => T, pidAlive: () => true });
 	gObs.tryHold();
+	// watchdog тикает только у держателя: свежий гейт (ни одного tryHold) не даёт права
+	assert.equal(conductorGate({ root: projE, pid: 999, now: () => T, pidAlive: () => true }).heldNow(), false, "heldNow до первого tryHold");
 	const gWatch = conductorGate({ root: projE, pid: 222, now: () => T, pidAlive: () => true });
 	let fnCalls = 0;
 	assert.equal(tickAsConductor(gWatch, () => { fnCalls++; }), false, "conductor: наблюдатель — fn не вызвана");

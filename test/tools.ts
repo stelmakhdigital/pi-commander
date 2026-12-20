@@ -216,6 +216,30 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline", "conductor.lock")), "rootless: лок не пишется без .pi/pipeline");
 }
 
+// Обычная сессия в живом проекте: первый тик берёт проект (лок с нашим pid) и эскалирует
+// чужую зависшую задачу — это единственное, что сообщает человеку о задачах, оставшихся
+// активными после смерти предыдущего conductor'а.
+{
+	const conductorSpec = "../index.ts?conductor=1";
+	const { default: commanderConductor } = (await import(conductorSpec)) as { default: typeof import("../index.ts").default };
+	const toolsC = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commanderConductor({ registerTool: (t: { name: string }) => toolsC.set(t.name, t as never), on: () => {} } as never);
+	const cwdC = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-conductor-"));
+	const outC = async (name: string, p: object) => (await toolsC.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdC })).content[0].text;
+	const dir = path.join(cwdC, ".pi", "pipeline", "T-stale");
+	fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+	const at = new Date(Date.now() - 120_000).toISOString();
+	const stale: TaskState = { id: "T-stale", dir, base_head: null, cwd: cwdC, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at };
+	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(stale));
+	assert.match(await outC("pipeline_status", { id: "T-stale" }), /stage=worker/, "conductor: корень зафиксирован вызовом инструмента");
+	await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
+	assert.equal(readState(cwdC, "T-stale")?.stage, "escalated", "conductor: взятие проекта эскалировало зависшую задачу");
+	assert.ok(fs.existsSync(path.join(dir, ".escalate")), "conductor: .escalate-файл записан (zombie-runTask смотрит на него)");
+	const lock = JSON.parse(fs.readFileSync(path.join(cwdC, ".pi", "pipeline", "conductor.lock"), "utf8"));
+	assert.equal(lock.pid, process.pid, "conductor: лок принадлежит этой сессии");
+}
+
+// Ниже — последний блок файла: после снятия PI_CMDER_ROLE в finally его инстанс стал бы обычным претендентом на лок, но к этому моменту процесса уже нет.
 // Поднятая панель (PI_CMDER_ROLE=agent): расширение грузится, инструменты отвечают
 // как раньше, но инстанс никогда не становится conductor'ом — очередь не тикает и
 // лок не пишется, даже когда лок пуст и в проекте есть активная задача (тот самый
