@@ -34,6 +34,7 @@ import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentP
 import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
 import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
+import { agentSession, conductorGate, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
 
@@ -139,14 +140,37 @@ export default function commander(pi: ExtensionAPI) {
 	let projectRoot = process.cwd();
 	const rootOf = (cwd?: string): string => (projectRoot = cwd || projectRoot);
 
-	/** Задачи, застрявшие в активной стадии из-за рестарта conductor'а → честная
-	 *  эскалация с уведомлением (иначе пользователь о них узнаёт только из pipeline_status).
+	/** Право тикать: лок проекта (conductor.ts). Гейт строится лениво по текущему
+	 *  projectRoot — корень фиксируется только первым вызовом инструмента (rootOf), и
+	 *  conductor, запущенный из $HOME, обязан охранять лок того каталога, чью очередь
+	 *  крутит. При смене корня старый лок не освобождается — по спеку освобождения
+	 *  нет, сердце само протухнет. Поднятые процессы (панель, rpc-ребёнок,
+	 *  PI_CMDER_ROLE=agent) на лок не претендуют вовсе — ни очереди, ни watchdog'а. */
+	let gate: ConductorGate | null = null;
+	let gateRoot = "";
+	const gateFor = (root: string): ConductorGate | null => {
+		if (agentSession()) return null;
+		if (gateRoot !== root) {
+			gateRoot = root;
+			gate = conductorGate({ root });
+		}
+		return gate;
+	};
+
+	/** Эскалация зависших задач — не при загрузке, а в момент взятия проекта:
+	 *  расширение грузится и в панелях, и в rpc-детях, и их стартовый обход хоронил
+	 *  живую задачу текстом «перезапустился»; при этом наследник мёртвого conductor'а
+	 *  обязан рассказать о задачах, оставшихся активными после его смерти.
 	 *  Обязательно через requestEscalation (.escalate-файл): крутящийся zombie-runTask
 	 *  старого инстанса смотрит именно на файл, stage он затёр бы следующим setStage. */
-	try {
-		for (const t of findActiveTasks(projectRoot))
-			escalateTask(t, "conductor перезапустился во время задачи — перезапусти (состояние: state.json)");
-	} catch {}
+	const escalateStale = (from: "fresh" | "dead" | "stale"): void => {
+		const reason = from === "fresh"
+			? "conductor перезапустился во время задачи — перезапусти (состояние: state.json)"
+			: "conductor умер посреди задачи — перезапусти (состояние: state.json)";
+		try {
+			for (const t of findActiveTasks(projectRoot)) escalateTask(t, reason);
+		} catch {}
+	};
 
 	/** Транспортный пул для планировщика/runTask: tmux + rpc-карта этой сессии. */
 	const pool: AgentPool = {
@@ -179,7 +203,11 @@ export default function commander(pi: ExtensionAPI) {
 
 	const launched = new Set<string>();
 
-	const queueTimer = setInterval(() => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), 3000);
+	const queueTimer = setInterval(() => {
+		// один инстанс на проект: тело тика — только под держанием лока (попытка — внутри tickAsConductor)
+		const g = gateFor(projectRoot);
+		if (g) tickAsConductor(g, () => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), escalateStale);
+	}, 3000);
 	queueTimer.unref();
 
 	/** Watchdog: зацикливание/простой агентов в активных этапах → nudge → авто-эскалация. */
@@ -199,6 +227,9 @@ export default function commander(pi: ExtensionAPI) {
 	const WD = wdConfig(); // пороги c учётом env PI_CMDER_*
 	const wd = new Watchdog();
 	const wdTimer = setInterval(() => {
+		// watchdog тикает по держанию с последнего тика очереди (heldNow): ритмы разные,
+		// но второго tryHold не нужно — а пока очередь проект не взяла, watchdog стоит вместе с ней
+		if (!gateFor(projectRoot)?.heldNow()) return;
 		const cwd = projectRoot;
 		// tick — async: ошибка вне пер-задачной обёртки (напр. readdir .pi/pipeline) ушла бы
 		// как unhandled rejection из setInterval и уложила бы conductor вместе с rpc-детьми

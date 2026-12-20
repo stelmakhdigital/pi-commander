@@ -165,11 +165,20 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 	return { tryHold, heldNow: () => held, owner: () => conductorOwner(o.root) };
 }
 
-/** Тик «только если держим»: took вызывает onTook (стартовая эскалация) до fn. */
+/** Тик «только если держим»: took вызывает onTook (стартовая эскалация) до fn.
+ *  Исключение из onTook глотается здесь, а не на сайте вызова: провал уведомления
+ *  не вправе калечить тик уже взятого проекта — вставшая очередь хуже молча
+ *  потерянной эскалации. */
 export function tickAsConductor(g: ConductorGate, fn: () => void, onTook?: (from: NonNullable<Hold["from"]>) => void): boolean {
 	const h = g.tryHold();
 	if (!h.held) return false;
-	if (h.took && h.from) onTook?.(h.from);
+	if (h.took && h.from) {
+		try {
+			onTook?.(h.from);
+		} catch {
+			// эскалация не прошла — очередь всё равно тикает
+		}
+	}
 	fn();
 	return true;
 }

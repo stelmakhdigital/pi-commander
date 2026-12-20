@@ -905,6 +905,19 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert.equal(tickAsConductor(gDead, () => {}, (f) => { tookSeen.push(f); }), true);
 	assert.deepEqual(tookSeen, ["stale", "dead"], "conductor: onTook(\"dead\") при захвате мёртвого");
 
+	// исключение из onTook глотаем здесь, а не на сайте вызова: тик очереди обязан
+	// состояться и после провала стартовой эскалации (иначе уведомление калечит очередь)
+	{
+		const projT = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gBoom = conductorGate({ root: projT, pid: 321, now: () => T, pidAlive: () => true });
+		let fnBoom = 0;
+		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }, () => { throw new Error("эскалация упала"); }), true, "conductor: onTook бросил — тик всё равно состоялся");
+		assert.equal(fnBoom, 1, "conductor: fn вызвана, когда onTook бросает");
+		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }), true, "conductor: следующий тик жив");
+		assert.equal(fnBoom, 2);
+		fs.rmSync(projT, { recursive: true });
+	}
+
 	// owner() — только чтение, без побочных эффектов; agentSession — флаг поднятого процесса
 	// (в projE к этому моменту держатель — gDead после захвата мёртвого)
 	assert.deepEqual(gObs.owner(), { pid: 444, at: readLock(projE).at }, "conductor: owner() читает лок");
