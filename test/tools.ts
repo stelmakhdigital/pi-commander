@@ -198,6 +198,24 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	}
 }
 
+// Проект без .pi/pipeline: возобновлять нечего — фоновых тиков нет, инстанс не создаёт
+// ни каталога, ни лока (дефект: сессия, открытая из $HOME, на первом же тике писала
+// вечно бьющееся сердце в ~/.pi/pipeline/conductor.lock). Свой инстанс commander —
+// повторный import со query (обычный кэшируется); env не трогаем, роль — обычная.
+{
+	const rootlessSpec = "../index.ts?rootless=1";
+	const { default: commanderRootless } = (await import(rootlessSpec)) as { default: typeof import("../index.ts").default };
+	const toolsR = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commanderRootless({ registerTool: (t: { name: string }) => toolsR.set(t.name, t as never), on: () => {} } as never);
+	const cwdR = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-rootless-"));
+	const outR = async (name: string, p: object) => (await toolsR.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdR })).content[0].text;
+	// корень фиксируется вызовом инструмента — временным каталогом без .pi/pipeline
+	assert.match(await outR("pipeline_status", {}), /Задач нет\./, "rootless: инструменты отвечают как раньше");
+	await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
+	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline")), "rootless: тик не создал .pi/pipeline");
+	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline", "conductor.lock")), "rootless: лок не пишется без .pi/pipeline");
+}
+
 // Поднятая панель (PI_CMDER_ROLE=agent): расширение грузится, инструменты отвечают
 // как раньше, но инстанс никогда не становится conductor'ом — очередь не тикает и
 // лок не пишется, даже когда лок пуст и в проекте есть активная задача (тот самый

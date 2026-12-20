@@ -150,6 +150,9 @@ export default function commander(pi: ExtensionAPI) {
 	let gateRoot = "";
 	const gateFor = (root: string): ConductorGate | null => {
 		if (agentSession()) return null;
+		// нет .pi/pipeline — нечего возобновлять: лок и сердце в $HOME были бы вечным мусором.
+		// gateRoot сбрасываем, чтобы гейт построился заново, когда каталог появится.
+		if (!fs.existsSync(PIPELINE_DIR(root))) { gateRoot = ""; return null; }
 		if (gateRoot !== root) {
 			gateRoot = root;
 			gate = conductorGate({ root });
@@ -168,7 +171,11 @@ export default function commander(pi: ExtensionAPI) {
 			? "conductor перезапустился во время задачи — перезапусти (состояние: state.json)"
 			: "conductor умер посреди задачи — перезапусти (состояние: state.json)";
 		try {
-			for (const t of findActiveTasks(projectRoot)) escalateTask(t, reason);
+			for (const t of findActiveTasks(projectRoot)) {
+				// свои запущенные задачи ведёт runTask, эскалируем только чужие зависшие
+				if (launched.has(t.id)) continue;
+				escalateTask(t, reason);
+			}
 		} catch {}
 	};
 
