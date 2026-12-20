@@ -13,6 +13,8 @@ export interface OrphanRow { name: string; pane: string }
  * адреса %N начинаются с %0, и под старой записью может сидеть свежая чужая панель.
  * Всё, что paneLooksAlive считает живым (pi, vim, node), — не наша сирота.
  * И чужие панели (не conductor их поднимал) — не закрываем никогда.
+ * Панель, в которую смотрят (прикреплённый клиент + активное окно + активная панель),
+ * не закрываем — уважение к живому человеку перед монитором; уйдёт — закроем в следующий свип.
  */
 export function orphanRows(
 	nowMs: number,
@@ -34,6 +36,7 @@ export function orphanRows(
 		if (!Number.isFinite(regMs) || nowMs - regMs < graceMs) continue;
 		const p = panes.get(pane);
 		if (!p) continue;
+		if (p.watched) continue; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
 		if (p.createdSec > Math.floor(regMs / 1000) + 2) continue; // допуск округления tmux до секунды
 		if (paneLooksAlive(p.dead, p.cmd)) continue;
 		out.push({ name: a.name, pane });

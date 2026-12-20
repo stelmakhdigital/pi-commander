@@ -980,24 +980,26 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	const now = Date.now();
 	const old = new Date(now - PANEL_GRACE_MS - 1000).toISOString();
 	const oldSec = Math.floor(Date.parse(old) / 1000);
-	const shell: PaneInfo = { dead: false, cmd: "zsh", createdSec: oldSec - 10 };
+	const shell: PaneInfo = { dead: false, cmd: "zsh", createdSec: oldSec - 10, watched: false };
 	const agentRow = (name: string, pane: string, registeredAt: string | null, kind = "tmux") => ({ name, surface: { kind, target: pane }, registeredAt });
 	const panes = (id: string, p: PaneInfo) => new Map<string, PaneInfo>([[id, p]]);
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: оболочка + запись старше grace");
-	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "pi", createdSec: oldSec - 10 }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: живой pi");
-	assert.deepEqual(orphanRows(now, panes("%1", { dead: true, cmd: "zsh", createdSec: oldSec - 10 }), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: pane_dead=1 — тоже сирота");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "pi", createdSec: oldSec - 10, watched: false }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: живой pi");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: true, cmd: "zsh", createdSec: oldSec - 10, watched: false }), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: pane_dead=1 — тоже сирота");
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", new Date(now - PANEL_GRACE_MS + 60_000).toISOString())], "%self", () => true), [], "orphans: моложе grace");
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%1", () => true), [], "orphans: своя панель");
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", null)], "%self", () => true), [], "orphans: registeredAt=null");
 	assert.deepEqual(orphanRows(now, new Map<string, PaneInfo>(), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: панели нет в снимке");
 	// панель МОЛОЖЕ записи: после рестарта tmux-сервера %N переиспользован чужой панелью
-	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 60 }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: панель свежее метки");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 60, watched: false }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: панель свежее метки");
 	// допуск округления tmux до секунды: createdSec == regSec + 2 — всё ещё наша
-	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 2 }), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: допуск 2 с");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 2, watched: false }), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: допуск 2 с");
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("r", "%1", old, "rpc")], "%self", () => true), [], "orphans: rpc не трогаем");
 	// чужая панель (kind=tmux, зарегистрирована человеком): каталога сессий нет — не закрываем никогда
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%self", () => false), [], "orphans: чужую панель не закрываем");
 	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%self", () => true), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: панель conductor’а — кандидат");
+	// панель под взглядом (прикреплённый клиент + активное окно + активная панель) — живое человеком место, не закрываем
+	assert.deepEqual(orphanRows(now, panes("%1", { ...shell, watched: true }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: панель под взглядом не закрываем");
 }
 
 console.log("selfcheck: OK");

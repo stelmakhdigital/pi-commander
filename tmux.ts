@@ -29,21 +29,35 @@ export function paneLooksAlive(dead: boolean, cmd: string): boolean {
 	return !dead && !cmd.startsWith("-") && !SHELL_CMDS.has(cmd);
 }
 
-export interface PaneInfo { dead: boolean; cmd: string; createdSec: number }
+export interface PaneInfo {
+	dead: boolean;
+	cmd: string;
+	createdSec: number;
+	/** Клиент смотрит в эту панель прямо сейчас (прикреплён + активное окно + активная панель). */
+	watched: boolean;
+}
 
 /** Снимок всех панелей ОДНИМ вызовом; tmux недоступен или панелей нет — пустая карта. */
 export function listPanes(): Map<string, PaneInfo> {
 	const out = new Map<string, PaneInfo>();
 	let raw = "";
 	try {
-		raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}");
+		raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}");
 	} catch {
 		return out;
 	}
 	for (const line of raw.split("\n")) {
-		const [id, dead, cmd = "", created = ""] = line.split("|");
-		if (!id.startsWith("%")) continue;
-		out.set(id, { dead: dead === "1", cmd, createdSec: Number(created) || 0 });
+		const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = ""] = line.split("|");
+		const createdSec = Number(created);
+		// Возраст — условие безопасности: без него панель не верифицируема, решений не принимаем.
+		if (!id?.startsWith("%") || created === "" || !Number.isFinite(createdSec) || createdSec <= 0) continue;
+		out.set(id, {
+			dead: dead === "1",
+			cmd,
+			createdSec,
+			// «в панель смотрят»: клиент прикреплён к сессии + активное окно + активная панель
+			watched: attached === "1" && winActive === "1" && paneActive === "1",
+		});
 	}
 	return out;
 }
