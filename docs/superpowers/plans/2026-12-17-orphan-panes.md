@@ -115,7 +115,9 @@ await check("pane record путь и цикл", () => {
 
 **Interfaces:**
 - Consumes: `paneRecordFile`, `readSnapshot` (уже), `ensureBackend().close`, `createTmuxBackend().captureTail`.
-- Produces: `orphanCandidate(o: { paneId: string; ageMs: number; now: number; panes: Map<string, { dead: boolean; cmd: string }>; selfPane: string; graceMs: number }): boolean`; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, now, graceMs, close: (paneId, tail) => void): string[]` (возвращает закрытые pane id).
+- Consumes additionally: `#{pane_created}` из того же `list-panes` (защита от переиспользования id, Global Constraints).
+- Produces: `type PaneInfo = { dead: boolean; cmd: string; createdSec: number }`; `orphanCandidate(o: { paneId: string; ageMs: number; panes: Map<string, PaneInfo>; selfPane: string; graceMs: number }): boolean` — где `ageMs` это возраст **метки** (mtime следа), а не панели; `SHELL_COMMANDS: Set<string>`; `ORPHAN_GRACE_MS = 120_000`; `sweepPaneRecords(dir, panes, nowMs, graceMs, close: (paneId, tail) => void): string[]` (возвращает закрытые pane id).
+- Правило возраста внутри `orphanCandidate`: `pane.createdSec * 1000 > ageMs-момент записи метки` ⇒ панель новее следа ⇒ это не наша панель, `false`. Формально: кандидат только если `createdSec <= (nowMs - ageMs)/1000 + 2` (допуск 2 с на округление tmux до секунды).
 
 - [ ] **Step 0: Мелочь из ревью Task 1 + эпоха сервера.** (а) `dropPaneRecord` сейчас вызывается
   безусловно после `close` (`index.ts:327,823,1025,1264`) — если `kill-pane` упал не по «панели нет»,
@@ -134,8 +136,13 @@ assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("zsh"), 
 assert(!orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("pi"), selfPane: "%0", graceMs: 120_000 }), "живой pi не трогаем");
 assert(!orphanCandidate({ paneId: "%1", ageMs: 5_000, now: 0, panes: P("zsh"), selfPane: "%0", graceMs: 120_000 }), "моложе grace — старт");
 assert(!orphanCandidate({ paneId: "%0", ageMs: 300_000, now: 0, panes: P("zsh"), selfPane: "%0", graceMs: 120_000 }), "свою панель не трогаем");
-assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("zsh", true), selfPane: "%0", graceMs: 120_000 }), "pane_dead");
+assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, panes: P("zsh", true), selfPane: "%0", graceMs: 120_000 }), "pane_dead");
+// защита от переиспользованного id: панель создана свежее, чем нашей метке 300 с — не наша
+assert(!orphanCandidate({ paneId: "%1", ageMs: 300_000, panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 1_000 }]]), selfPane: "%0", graceMs: 120_000 }), "панель новее следа");
+// наша: панель создана раньше метки (now=1_300_000 ⇒ метка написана при t≈1000)
+assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 1_300_000, panes: new Map([["%1", { dead: false, cmd: "zsh", createdSec: 900 }]]), selfPane: "%0", graceMs: 120_000 }), "панель старше следа");
 ```
+В сигнатуре `now` обязана быть (это `nowMs` свипа) — строки выше без `now` означают `now = ageMs`, то есть метка написана при `t≈0`; вставляйте `now` явно, как в двух последних строках, а первый блок приведите к единой форме. Смысл проверяемого — два случая «панель младше метки» / «панель старше метки», а не буккаль этих литералов.
 
 Второй тест: `sweepPaneRecords` на `mkdtemp`-дереве со следами (`%1.pane` — оболочка, старше grace; `%2.pane` — живой pi; битый файл) закрывает ровно `%1`, битый след оставляет, список возвращает.
 
@@ -158,9 +165,10 @@ assert(orphanCandidate({ paneId: "%1", ageMs: 300_000, now: 0, panes: P("zsh", t
 
 **Interfaces:**
 - Consumes: `SHELL_CMDS`/`paneState` (`tmux.ts`), `loadRegistry`, `notify`, `capturePane`/`formatPaneTail`.
-- Produces: `type PaneInfo = { dead: boolean; cmd: string }`; `listPanes(): Map<string, PaneInfo>`; `orphanRows(now, panes, agents, graceMs): { name: string; pane: string; tail: string }[]`; `PANEL_GRACE_MS = 600_000`.
+- Consumes additionally: `#{pane_created}` (тот же снимок, что и в Task 2 — формат общий).
+- Produces: `type PaneInfo = { dead: boolean; cmd: string; createdSec: number }` — ОДНА форма на два репозитория, не две; `listPanes(): Map<string, PaneInfo>`; `orphanRows(now, panes, agents, graceMs): { name: string; pane: string; tail: string }[]` — кандидат только если панель не старше `registeredAt` записи (допуск 2 с), иначе запись проходим молча (её владелец перерегистрирует сам); `PANEL_GRACE_MS = 600_000`.
 
-- [ ] **Step 1: Падающий тест** в `test/selfcheck.ts` (снимок панелей передаётся, tmux не дёргается): агент с панелью в оболочке и `registeredAt` старше `PANEL_GRACE_MS` → строка в ответе; агент с живым pi → пусто; своя панель (`selfPane`) → пусто; панель, которой нет в снимке → пусто (её уже нет).
+- [ ] **Step 1: Падающий тест** в `test/selfcheck.ts` (снимок панелей передаётся, tmux не дёргается): агент с панелью в оболочке и `registeredAt` старше `PANEL_GRACE_MS` → строка в ответе; агент с живым pi → пусто; своя панель (`selfPane`) → пусто; панель, которой нет в снимке → пусто (её уже нет); **панель создана свежее `registeredAt`** (переиспользованный после рестарта id) → пусто.
 
 - [ ] **Step 2: Убедиться, что тест падает** (`Cannot find module '../orphans.ts'`).
 
