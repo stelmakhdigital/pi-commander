@@ -34,7 +34,7 @@ import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentP
 import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail } from "./tmux.ts";
 import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
-import { agentSession, conductorGate, tickAsConductor, type ConductorGate } from "./conductor.ts";
+import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
 
@@ -642,10 +642,18 @@ export default function commander(pi: ExtensionAPI) {
 		async execute(_id, _p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
-			if (!reg.agents.length) return text("Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]");
+			// человек видит, кто держит проект, не гадая, из какого окна смотреть; pid — из файла, виден и мёртвый владелец до захвата
+			const lines: string[] = [];
+			const own = conductorOwner(cwd);
+			lines.push(!own
+				? "conductor: нет (очередь стоит — откройте сессию conductor'а)"
+				: own.pid === process.pid
+					? `conductor: ${own.pid} (эта сессия)`
+					: `conductor: ${own.pid} (не эта сессия — очередь отсюда не тикает)`);
+			if (!reg.agents.length) return text([...lines, "Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]"].join("\n"));
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
-			const lines = reg.agents.flatMap((a) => {
+			lines.push(...reg.agents.flatMap((a) => {
 				// одно снятие list-panes на актёра: снимок питает и шапку, и строку активности
 				// (раньше agentRows(..., false) звала paneState вторым разом). Шапка — через
 				// пробку probedSnap на этом же снимке (без второго вызова tmux): «✗ МЁРТВ»
@@ -659,7 +667,7 @@ export default function commander(pi: ExtensionAPI) {
 					// подагенты видны вне привязки к задаче; экран не снимаем — инструмент дёргают часто
 					...activityBlock(agentRows(cwd, a, Date.now(), false, snap)),
 				];
-			});
+			}));
 			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");
 			return text(lines.join("\n"));

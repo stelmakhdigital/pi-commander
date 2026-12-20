@@ -237,6 +237,8 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	assert.ok(fs.existsSync(path.join(dir, ".escalate")), "conductor: .escalate-файл записан (zombie-runTask смотрит на него)");
 	const lock = JSON.parse(fs.readFileSync(path.join(cwdC, ".pi", "pipeline", "conductor.lock"), "utf8"));
 	assert.equal(lock.pid, process.pid, "conductor: лок принадлежит этой сессии");
+	// человек видит держателя проекта в выводе, не гадая, из какого окна смотреть
+	assert.match(await outC("pipeline_agents", {}), new RegExp(`conductor: ${process.pid} \\(эта сессия\\)`), "conductor: строка владельца в pipeline_agents");
 }
 
 // Ниже — последний блок файла: после снятия PI_CMDER_ROLE в finally его инстанс стал бы обычным претендентом на лок, но к этому моменту процесса уже нет.
@@ -269,6 +271,8 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 		await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
 		assert.equal(readState(cwdA, "T-live")?.stage, "worker", "agent: активная задача не эскалирована чужим тиком");
 		assert.ok(!fs.existsSync(path.join(cwdA, ".pi", "pipeline", "conductor.lock")), "agent: лок проекта не пишется");
+		// строка есть и не обещает тиканье очереди отсюда (лок не написан — «нет», чужой — «не эта сессия»)
+		assert.match(await outA("pipeline_agents", {}), /conductor: .*(не эта сессия|нет)/, "agent: pipeline_agents не обещает тиканье отсюда");
 	} finally {
 		if (savedRole === undefined) delete process.env.PI_CMDER_ROLE;
 		else process.env.PI_CMDER_ROLE = savedRole;
