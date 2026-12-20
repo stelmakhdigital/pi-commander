@@ -211,6 +211,7 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	const outR = async (name: string, p: object) => (await toolsR.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdR })).content[0].text;
 	// корень фиксируется вызовом инструмента — временным каталогом без .pi/pipeline
 	assert.match(await outR("pipeline_status", {}), /Задач нет\./, "rootless: инструменты отвечают как раньше");
+	assert.match(await outR("pipeline_agents", {}), /conductor: нет \(очередь стоит/, "rootless: владелец — никто");
 	await new Promise((r) => setTimeout(r, 3200)); // тик очереди заведомо успевает произойти
 	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline")), "rootless: тик не создал .pi/pipeline");
 	assert.ok(!fs.existsSync(path.join(cwdR, ".pi", "pipeline", "conductor.lock")), "rootless: лок не пишется без .pi/pipeline");
