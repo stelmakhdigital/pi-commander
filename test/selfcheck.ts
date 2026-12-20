@@ -892,10 +892,17 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	writeLock(projF, "{ nope");
 	assert.equal(conductorOwner(projF), null, "conductor: conductorOwner на битый лок — null");
 	assert.deepEqual(gObs.owner(), conductorOwner(projE), "conductor: gate.owner — она же conductorOwner");
-	process.env.PI_CMDER_ROLE = "agent";
-	assert.equal(agentSession(), true, "conductor: PI_CMDER_ROLE=agent — поднятый процесс");
-	delete process.env.PI_CMDER_ROLE;
-	assert.equal(agentSession(), false, "conductor: без флага — обычная сессия");
+	const savedRole = process.env.PI_CMDER_ROLE;
+	try {
+		process.env.PI_CMDER_ROLE = "agent";
+		assert.equal(agentSession(), true, "conductor: PI_CMDER_ROLE=agent — поднятый процесс");
+		delete process.env.PI_CMDER_ROLE;
+		assert.equal(agentSession(), false, "conductor: без флага — обычная сессия");
+	} finally {
+		// вернуть env процесса: упавший assert не должен ронять flag на весь selfcheck
+		if (savedRole === undefined) delete process.env.PI_CMDER_ROLE;
+		else process.env.PI_CMDER_ROLE = savedRole;
+	}
 
 	fs.rmSync(proj, { recursive: true });
 	fs.rmSync(projB, { recursive: true });

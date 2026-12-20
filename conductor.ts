@@ -24,6 +24,7 @@ export const conductorLockFile = (root: string): string => path.join(root, ".pi"
 /** Только прочитать лок, без побочных эффектов; битый/отсутствующий → null. */
 export function conductorOwner(root: string): { pid: number; at: string } | null {
 	const raw = readLock(conductorLockFile(root));
+	// Расхождение с tryHold осознанно: лок с нечитаемым `at` здесь — владелец (строка полезна человеку), а tryHold считает такое сердце протухшим.
 	return raw && typeof raw.pid === "number" && typeof raw.at === "string" ? { pid: raw.pid, at: raw.at } : null;
 }
 
@@ -108,6 +109,8 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 		const foreign = typeof raw?.pid === "number" && typeof raw.at === "string" ? raw : null;
 		// 2. файла нет / не читается / нет числа pid. Битый файл на диске —
 		// владелец не доказан: захватываем как мёртвого, иначе проект навсегда в наблюдателях.
+		// Сюда же попадает свой pid с побитым `at` (файл испортили снаружи): шаг 1 пропущен,
+		// takeover вернёт took:true/from:"dead" и ложную стартовую эскалацию — осознанно, порча локи реже, чем потерянный лок.
 		if (!foreign) {
 			if (raw !== null || exists()) return takeover("dead");
 			if (createOwn()) {
