@@ -269,7 +269,7 @@ export default function commander(pi: ExtensionAPI) {
 		try {
 			for (const r of orphanRows(Date.now(), listPanes(), loadRegistry(cwd).agents, process.env.TMUX_PANE ?? "", (name) => fs.existsSync(panelSessionDir(cwd, name)))) {
 				const tail = formatPaneTail(capturePane(r.pane));
-				notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел · ${tail}`);
+				notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел ${Math.max(1, Math.round(r.ageMs / 60_000))} мин назад · ${tail}`);
 				try { killPane(r.pane); } catch { /* панели уже нет — пусть чистит pipeline_remove */ }
 			}
 		} catch (e) {

@@ -4,7 +4,7 @@ import { paneLooksAlive, type PaneInfo } from "./tmux.ts";
 /** Панель из реестра закрываем, только если запись старше этого срока: меньше — агент ещё стартует. */
 export const PANEL_GRACE_MS = 600_000;
 
-export interface OrphanRow { name: string; pane: string }
+export interface OrphanRow { name: string; pane: string; ageMs: number }
 
 /**
  * Кандидаты на закрытие среди tmux-панелей реестра. Не трогает: rpc-агентов (панели нет),
@@ -39,7 +39,7 @@ export function orphanRows(
 		if (p.watched) continue; // человек смотрит в панель — не закрываем; уйдёт — закроем в следующий свип
 		if (p.createdSec > Math.floor(regMs / 1000) + 2) continue; // допуск округления tmux до секунды
 		if (paneLooksAlive(p.dead, p.cmd)) continue;
-		out.push({ name: a.name, pane });
+		out.push({ name: a.name, pane, ageMs: nowMs - regMs });
 	}
 	return out;
 }
