@@ -37,20 +37,28 @@ export interface PaneInfo {
 	watched: boolean;
 }
 
-/** Снимок всех панелей ОДНИМ вызовом; tmux недоступен или панелей нет — пустая карта. */
-export function listPanes(): Map<string, PaneInfo> {
+/** Формат снимка панелей. Экспортирован: тест проверяет, что возрасное поле в нём есть
+ *  (на tmux 3.7 без session_created снимок был бы пустым — и молча, без красных тестов). */
+export const PANE_SNAPSHOT_FMT = "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}|#{session_created}";
+
+/**
+ * Разбор вывода list-panes — отдельная чистая функция: формат живёт в tmux и тестится без него.
+ *
+ * Якорь возраста: `pane_created`, если сервер его отдаёт (tmux ≤ 3.6), иначе `session_created`.
+ * В tmux 3.7 `pane_created` убрали — строка пустая у ВСЕХ панелей (в man 3.7c из *_created
+ * остался только session_created), и снимок без фолбэка получался пустым: свип молчал вовсе.
+ * session_created не позже самой панели и так же ловит переиспользование pane id после
+ * рестарта сервера (сервер умер → сессии пересозданы → их время свежее любой нашей записи).
+ *
+ * Панель без верифицируемого возраста (оба поля пусты/не число/≤ 0) в снимок НЕ попадает:
+ * возраст — условие безопасности, без него решений не принимаем.
+ */
+export function parsePanes(raw: string): Map<string, PaneInfo> {
 	const out = new Map<string, PaneInfo>();
-	let raw = "";
-	try {
-		raw = tmux("list-panes", "-a", "-F", "#{pane_id}|#{pane_dead}|#{pane_current_command}|#{pane_created}|#{session_attached}|#{window_active}|#{pane_active}");
-	} catch {
-		return out;
-	}
 	for (const line of raw.split("\n")) {
-		const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = ""] = line.split("|");
-		const createdSec = Number(created);
-		// Возраст — условие безопасности: без него панель не верифицируема, решений не принимаем.
-		if (!id?.startsWith("%") || created === "" || !Number.isFinite(createdSec) || createdSec <= 0) continue;
+		const [id, dead, cmd = "", created = "", attached = "", winActive = "", paneActive = "", sessCreated = ""] = line.split("|");
+		const createdSec = Number(created !== "" ? created : sessCreated);
+		if (!id?.startsWith("%") || !Number.isFinite(createdSec) || createdSec <= 0) continue;
 		out.set(id, {
 			dead: dead === "1",
 			cmd,
@@ -60,6 +68,17 @@ export function listPanes(): Map<string, PaneInfo> {
 		});
 	}
 	return out;
+}
+
+/** Снимок всех панелей ОДНИМ вызовом; tmux недоступен или панелей нет — пустая карта. */
+export function listPanes(): Map<string, PaneInfo> {
+	let raw = "";
+	try {
+		raw = tmux("list-panes", "-a", "-F", PANE_SNAPSHOT_FMT);
+	} catch {
+		return new Map<string, PaneInfo>();
+	}
+	return parsePanes(raw);
 }
 
 /** Закрыть панель. Бросает, если панели уже нет — вызывающий трактует это как «уже убрали». */

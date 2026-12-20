@@ -9,7 +9,7 @@ import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
-import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
+import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 import { orphanRows, PANEL_GRACE_MS, type OrphanRow } from "../orphans.ts";
@@ -1008,6 +1008,24 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	}
 	// панель под взглядом (прикреплённый клиент + активное окно + активная панель) — живое человеком место, не закрываем
 	assert.deepEqual(orphanRows(now, panes("%1", { ...shell, watched: true }), [agentRow("w", "%1", old)], "%self", () => true), [], "orphans: панель под взглядом не закрываем");
+}
+
+// parsePanes: разбор снимка панелей (формат живёт в tmux — тестируем строку, не сервер)
+{
+	// tmux ≤ 3.6: pane_created есть, он и есть возраст
+	const old = parsePanes("%1|0|zsh|100|0|1|1|50\n");
+	assert(old.get("%1")?.createdSec === 100, "parsePanes: pane_created старшего tmux — возраст");
+	assert(old.get("%1")?.watched === false, "parsePanes: клиент не прикреплён — не watched");
+	// tmux 3.7: pane_created убрали (пусто у всех), возраст берём из session_created
+	const three7 = parsePanes("%1|0|zsh||1|1|1|1790000000\n%2|1|node||1|0|0|1790000001\n");
+	assert(three7.size === 2, "parsePanes: tmux 3.7 — панели в снимке, а не пустая карта");
+	assert(three7.get("%1")?.createdSec === 1790000000, "parsePanes: якорь session_created, когда pane_created пуст");
+	assert(three7.get("%1")?.watched === true, "parsePanes: прикреплён + активное окно + активная панель");
+	assert(three7.get("%2")?.dead === true && three7.get("%2")?.watched === false, "parsePanes: pane_dead и неактивная панель");
+	// возраста нет вообще ни в одном поле — панель не верифицируема, в снимок не попадает
+	assert(parsePanes("%1|0|zsh||1|1|1\n%2|0|zsh|abc|1|1|1|0\n%3|0|zsh||1|1|1|0\n").size === 0, "parsePanes: без верифицируемого возраста панель отсеивается");
+	assert(parsePanes("can't find session\n").size === 0 && parsePanes("").size === 0, "parsePanes: мусор и пусто — пустая карта");
+	assert(PANE_SNAPSHOT_FMT.includes("#{session_created}") && PANE_SNAPSHOT_FMT.includes("#{pane_created}"), "формат снимка запрашивает оба возрасных поля");
 }
 
 console.log("selfcheck: OK");
