@@ -12,6 +12,8 @@ import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
+import { orphanRows, PANEL_GRACE_MS, type OrphanRow } from "../orphans.ts";
+import type { PaneInfo } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
 
@@ -971,6 +973,28 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	fs.rmSync(projE, { recursive: true });
 	fs.rmSync(projF, { recursive: true });
 	console.log("conductor: OK");
+}
+
+// orphans: критерий сироты — чистая функция, снимок панелей передаётся, tmux не дёргается
+{
+	const now = Date.now();
+	const old = new Date(now - PANEL_GRACE_MS - 1000).toISOString();
+	const oldSec = Math.floor(Date.parse(old) / 1000);
+	const shell: PaneInfo = { dead: false, cmd: "zsh", createdSec: oldSec - 10 };
+	const agentRow = (name: string, pane: string, registeredAt: string | null, kind = "tmux") => ({ name, surface: { kind, target: pane }, registeredAt });
+	const panes = (id: string, p: PaneInfo) => new Map<string, PaneInfo>([[id, p]]);
+	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%self"), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: оболочка + запись старше grace");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "pi", createdSec: oldSec - 10 }), [agentRow("w", "%1", old)], "%self"), [], "orphans: живой pi");
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: true, cmd: "zsh", createdSec: oldSec - 10 }), [agentRow("w", "%1", old)], "%self"), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: pane_dead=1 — тоже сирота");
+	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", new Date(now - PANEL_GRACE_MS + 60_000).toISOString())], "%self"), [], "orphans: моложе grace");
+	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", old)], "%1"), [], "orphans: своя панель");
+	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("w", "%1", null)], "%self"), [], "orphans: registeredAt=null");
+	assert.deepEqual(orphanRows(now, new Map<string, PaneInfo>(), [agentRow("w", "%1", old)], "%self"), [], "orphans: панели нет в снимке");
+	// панель МОЛОЖЕ записи: после рестарта tmux-сервера %N переиспользован чужой панелью
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 60 }), [agentRow("w", "%1", old)], "%self"), [], "orphans: панель свежее метки");
+	// допуск округления tmux до секунды: createdSec == regSec + 2 — всё ещё наша
+	assert.deepEqual(orphanRows(now, panes("%1", { dead: false, cmd: "zsh", createdSec: oldSec + 2 }), [agentRow("w", "%1", old)], "%self"), [{ name: "w", pane: "%1" }] as OrphanRow[], "orphans: допуск 2 с");
+	assert.deepEqual(orphanRows(now, panes("%1", shell), [agentRow("r", "%1", old, "rpc")], "%self"), [], "orphans: rpc не трогаем");
 }
 
 console.log("selfcheck: OK");

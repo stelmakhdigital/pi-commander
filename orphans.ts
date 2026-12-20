@@ -1,0 +1,37 @@
+/** Критерий сироты панели из реестра — чистая функция над снимком панелей (tmux не дёргается). */
+import { paneLooksAlive, type PaneInfo } from "./tmux.ts";
+
+/** Панель из реестра закрываем, только если запись старше этого срока: меньше — агент ещё стартует. */
+export const PANEL_GRACE_MS = 600_000;
+
+export interface OrphanRow { name: string; pane: string }
+
+/**
+ * Кандидаты на закрытие среди tmux-панелей реестра. Не трогает: rpc-агентов (панели нет),
+ * свою панель, записи без метки регистрации, записи моложе grace, панели, которой нет в снимке
+ * (её уже нет — чистит pipeline_remove), и панели МОЛОЖЕ записи: после рестарта tmux-сервера
+ * адреса %N начинаются с %0, и под старой записью может сидеть свежая чужая панель.
+ * Всё, что paneLooksAlive считает живым (pi, vim, node), — не наша сирота.
+ */
+export function orphanRows(
+	nowMs: number,
+	panes: Map<string, PaneInfo>,
+	agents: { name: string; surface: { kind: string; target: string }; registeredAt: string | null }[],
+	selfPane: string,
+	graceMs: number = PANEL_GRACE_MS,
+): OrphanRow[] {
+	const out: OrphanRow[] = [];
+	for (const a of agents) {
+		if (!a.surface.kind.startsWith("tmux")) continue;
+		const pane = a.surface.target;
+		if (!pane || pane === selfPane || !a.registeredAt) continue;
+		const regMs = Date.parse(a.registeredAt);
+		if (!Number.isFinite(regMs) || nowMs - regMs < graceMs) continue;
+		const p = panes.get(pane);
+		if (!p) continue;
+		if (p.createdSec > Math.floor(regMs / 1000) + 2) continue; // допуск округления tmux до секунды
+		if (paneLooksAlive(p.dead, p.cmd)) continue;
+		out.push({ name: a.name, pane });
+	}
+	return out;
+}
