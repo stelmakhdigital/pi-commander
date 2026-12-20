@@ -42,10 +42,18 @@ const readLock = (file: string): { pid?: unknown; at?: unknown } | null => {
 // Атомарная запись локи: writeFileSync = truncate + запись, конкурентный читатель
 // в этом окне видит пустой файл и выбивает живого владельца как мёртвого. tmp в том
 // же каталоге: rename переставляет целиком, link создаёт сразу с полным содержимым.
+// Имя — домовая конвенция `${file}.${pid}.tmp` (state.ts atomicWrite, watchdog фильтрует
+// транзиенты по суффиксу); сироту снимаем безусловно: он — hardlink живого лока,
+// запись в общий inode = та самая гонка, которую атомарный путь и закрывал.
 const writeLockAtomic = (file: string, payload: { pid: number; at: string }, mode: "create" | "replace"): boolean => {
-	const tmp = `${file}.tmp.${payload.pid}`;
+	const tmp = `${file}.${payload.pid}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
+		try {
+			fs.unlinkSync(tmp);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; // прочий провал снятия — не пишем вслепую
+		}
 		fs.writeFileSync(tmp, JSON.stringify(payload));
 		if (mode === "create") fs.linkSync(tmp, file); // EEXIST = «кто-то успел раньше»
 		else fs.renameSync(tmp, file);

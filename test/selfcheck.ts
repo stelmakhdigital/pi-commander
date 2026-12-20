@@ -824,6 +824,23 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 		fs.rmSync(pAt, { recursive: true });
 	}
 
+	// tmp по домовой конвенции `${file}.${pid}.tmp` и снимается перед записью: tmp, оставленный
+	// умершим между link и finally процессом, — hardlink живого лока, и запись по такому
+	// имени затрёт общий inode с действующим локом — ровно та гонка, что чинил атомарный путь.
+	{
+		const pOrph = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		const gOrph = conductorGate({ root: pOrph, pid: 555, now: () => T, pidAlive: () => true });
+		gOrph.tryHold();
+		const lock = conductorLockFile(pOrph);
+		fs.linkSync(lock, `${lock}.555.tmp`); // сирота от прошлой попытки этим же pid
+		assert.deepEqual(gOrph.tryHold(), { held: true, took: false }, "conductor: сердце обновляется и под осиротевшим tmp-линком");
+		assert.deepEqual(conductorOwner(pOrph), { pid: 555, at: new Date(T).toISOString() }, "conductor: лок после тика — полный объект с целым at");
+		for (const f of fs.readdirSync(path.join(pOrph, ".pi", "pipeline"))) {
+			assert.ok(!f.endsWith(".tmp"), `conductor: tmp-сирота снят — в каталоге локи не осталось ${f}`);
+		}
+		fs.rmSync(pOrph, { recursive: true });
+	}
+
 	// гонка двух воришек: проигравший сверяется после записи и становится наблюдателем.
 	// now() впрыскивает чужой лок в окно между нашим unlink и эксклюзивным созданием.
 	const projD = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
