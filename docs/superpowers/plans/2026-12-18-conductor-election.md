@@ -157,7 +157,7 @@ git commit -m "feat: панели и rpc-дети получают PI_CMDER_ROLE
 - [ ] **Step 6: Wiring в `index.ts`**
 
 - `const gate = agentSession() ? null : conductorGate({ root: projectRoot })` — при флаге локи нет вообще;
-- тело `setInterval` очереди (`index.ts:174`) обернуть в `tickAsConductor(gate, () => tickQueue(…), onTook)`; `onTook` вызывает обход зависших задач: `fresh` → прежний текст «conductor перезапустился во время задачи — перезапусти (состояние: state.json)», `dead`/`stale` → «conductor умер посреди задачи — перезапусти (состояние: state.json)». Исключение из `onTook` не должно убивать тик очереди (ревью Task 1): либо глотать его внутри `tickAsConductor`, либо оборачивать на сайте — и закрепить тестом, что `fn()` вызвана, когда `onTook` бросает.
+- тело `setInterval` очереди (`index.ts:182`) обернуть в `tickAsConductor(gate, () => tickQueue(…), onTook)`; `onTook` вызывает обход зависших задач: `fresh` → прежний текст «conductor перезапустился во время задачи — перезапусти (состояние: state.json)», `dead`/`stale` → «conductor умер посреди задачи — перезапусти (состояние: state.json)». Исключение из `onTook` не должно убивать тик очереди (ревью Task 1): либо глотать его внутри `tickAsConductor`, либо оборачивать на сайте — и закрепить тестом, что `fn()` вызвана, когда `onTook` бросает.
 - **удалить** обход `findActiveTasks` из момента загрузки (`index.ts:146-149`) — он имеет смысл только тому, кто взял проект;
 - тело `wdTimer` (`index.ts:201`) — под то же держание через `gate.heldNow()` (ритм watchdog'а ≠ ритм очереди, второго `tryHold` не нужен: `heldNow()` берёт результат последнего тика очереди). Если очередь ещё ни разу не тикнула (`heldNow() === false`), watchdog не тикает — это правильно, держать проект начнёт очередь.
 
