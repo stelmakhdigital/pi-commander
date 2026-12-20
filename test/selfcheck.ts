@@ -495,6 +495,11 @@ assert.equal(
 	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
 );
 assert.equal(piPanelCmd({ boot: "b" }), "PI_CMDER_ROLE=agent pi 'b'", "панель: без sessionDir и yolo — только флаг да промпт");
+// cwd панели: задача может жить не в каталоге conductor'а — split-window иначе наследует его каталог
+assert.equal(piPanelCmd({ cwd: "/home/me/proj", boot: "b" }), "cd '/home/me/proj' && PI_CMDER_ROLE=agent pi 'b'", "панель: cwd — переход перед запуском pi");
+assert.equal(piPanelCmd({ cwd: "/home/a b/proj", sessionDir: "/tmp/s", boot: "b" }), "cd '/home/a b/proj' && PI_CMDER_ROLE=agent pi --session-dir '/tmp/s' 'b'", "панель: cwd с пробелом в кавычках");
+assert.equal(piPanelCmd({ cwd: "/home/x'y", boot: "b" }), "cd '/home/xy' && PI_CMDER_ROLE=agent pi 'b'", "панель: кавычка в cwd вырезана");
+assert.ok(!piPanelCmd({ boot: "b" }).startsWith("cd "), "панель: без cwd — без перехода (каталог conductor'а как был)");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.

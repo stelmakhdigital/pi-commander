@@ -591,14 +591,14 @@ export default function commander(pi: ExtensionAPI) {
 		name: "pipeline_register",
 		label: "pipeline_register",
 		description:
-			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux: существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны). По умолчанию без pane — tmux-split (видимая плитка), с pane — tmux. yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
+			"Зарегистрировать pipeline-агента и отправить bootstrap. kind=tmux: существующая pi-сессия в tmux-пане (pane). kind=tmux-auto: conductor сам откроет отдельное окно с pi. kind=tmux-split: откроет split-панель в окне conductor'а (все агенты видны сразу). kind=rpc: conductor поднимет `pi --mode rpc` (model, cwd опциональны) — невидимый транспорт, для отладки. По умолчанию ВСЕГДА без pane — tmux-split (видимая плитка: агент, его tool-вызовы и подагенты на экране), с pane — tmux. cwd у tmux-панели задаёт рабочий каталог задачи (панель иначе наследует каталог conductor'а). yolo=true: панель/окно запускается с `pi --yolo` (автономно, без вопросов и guard'ов; kind=tmux-auto/split). Разрешено несколько агентов на роль (для параллельных задач).",
 		parameters: Type.Object({
 			name: Type.String({ description: "Имя агента" }),
 			role: Type.String({ description: "Роль: worker | planner | judge" }),
 			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux, если дан pane, иначе tmux-split (плитка в окне conductor'а — агенты и их подагенты видны); tmux-auto = отдельное окно" })),
 			pane: Type.Optional(Type.String({ description: "tmux-панель, например %12" })),
 			model: Type.Optional(Type.String({ description: "модель (kind=rpc)" })),
-			cwd: Type.Optional(Type.String({ description: "рабочий каталог (kind=rpc; default: каталог проекта)" })),
+			cwd: Type.Optional(Type.String({ description: "рабочий каталог агента (kind=rpc и tmux-auto/split; default: каталог проекта conductor'а). Без него панель наследует каталог панели conductor'а." })),
 			yolo: Type.Optional(Type.Boolean({ description: "запустить pi с --yolo (kind=tmux-auto/split)" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
@@ -624,7 +624,7 @@ export default function commander(pi: ExtensionAPI) {
 					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
 					const sessionDir = panelSessionDir(cwd, p.name);
 					fs.mkdirSync(sessionDir, { recursive: true });
-					const cmd = piPanelCmd({ sessionDir, yolo: p.yolo, boot });
+					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, boot });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
 				} catch (e) {
