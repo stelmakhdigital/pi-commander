@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
-import { LineBuffer, responseError } from "../rpc.ts";
+import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
@@ -470,24 +470,28 @@ assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёр
 assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
 }
 
-// команда запуска панели: --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+// команда запуска панели: флаги детей conductor'а — PI_CMDER_ROLE=agent (на лок не
+// претендуют) + --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
+assert.match(piPanelCmd({ boot: "привет" }), /^PI_CMDER_ROLE=agent pi /, "панель не претендует на лок");
+assert.equal(rpcEnv({ PATH: "/x" }).PI_CMDER_ROLE, "agent", "rpc-ребёнок — тоже");
+assert.equal(rpcEnv({ PI_CMDER_ROLE: "conductor" }).PI_CMDER_ROLE, "agent", "ребёнок перебивает унаследованное");
 assert.equal(
 	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
-	"pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
 	"панель: флаги до промпта, вложенные кавычки вырезаны",
 );
 // tmux исполняет команду через оболочку: путь каталога с пробелом без кавычек = бита панель
 assert.equal(
 	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions", boot: "b" }),
-	"pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
 	"панель: путь с пробелом в одинарных кавычках (кавычки из самого пути вырезаны)",
 );
 assert.equal(
 	piPanelCmd({ sessionDir: "/tmp/it's", boot: "b" }),
-	"pi --session-dir '/tmp/its' 'b'",
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/its' 'b'",
 	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
 );
-assert.equal(piPanelCmd({ boot: "b" }), "pi 'b'", "панель: без sessionDir и yolo — как раньше");
+assert.equal(piPanelCmd({ boot: "b" }), "PI_CMDER_ROLE=agent pi 'b'", "панель: без sessionDir и yolo — только флаг да промпт");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.

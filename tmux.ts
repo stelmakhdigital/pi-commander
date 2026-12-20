@@ -64,11 +64,13 @@ export function debouncedAlive(snapshot: (target: string) => boolean): (target: 
 
 /** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
  *  вырезаны (одинарные ломают кавычение строки в tmux). Каталог сессий — в одинарных
- *  кавычках: tmux исполняет команду через оболочку, путь с пробелом без кавычек бита. */
+ *  кавычках: tmux исполняет команду через оболочку, путь с пробелом без кавычек бита.
+ *  Префикс PI_CMDER_ROLE=agent — панель поднята conductor'ом и на лок проекта не
+ *  претендует (спека «Право претендовать»); оболочка исполняет префикс как обычно. */
 export function piPanelCmd(o: { sessionDir?: string; yolo?: boolean; boot: string }): string {
 	const sq = (s: string) => "'" + s.replace(/'/g, "") + "'";
 	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", sq(o.sessionDir)] : []), ...(o.yolo ? ["--yolo"] : [])];
-	return flags.join(" ") + " " + sq(o.boot);
+	return "PI_CMDER_ROLE=agent " + flags.join(" ") + " " + sq(o.boot);
 }
 
 /** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.
