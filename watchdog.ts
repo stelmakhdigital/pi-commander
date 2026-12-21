@@ -415,7 +415,10 @@ export class Watchdog {
 		// 2b) turn завершён, а done-файла нет: «забыл финальный шаг» — ждать 15 мин
 		// idle-порога смысла нет (после settle агент уже ничего не пишет).
 		// Q&A пропускаем: worker честно ждёт ответа planner'а, ему нюдж не адрес.
-		if (!qaWaiting(t) && now - w.lastNudgeAt >= this.C.nuIntervalMs) {
+		// Нюджев больше нет смысла ждать: когда лимит нюджей выбран, эскалация идёт в этом же
+		// тике, а не через ещё один nuIntervalMs (на живом прогоне это были лишние 10 минут
+		// молчания агенту, который физически не может ответить).
+		if (!qaWaiting(t) && (now - w.lastNudgeAt >= this.C.nuIntervalMs || w.nudges >= this.C.maxNudges)) {
 			const stuck = this.settledActor(t, h);
 			if (stuck) {
 				if (w.nudges >= this.C.maxNudges) {

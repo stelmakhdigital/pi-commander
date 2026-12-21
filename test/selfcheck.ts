@@ -1107,6 +1107,20 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert.equal(turnState(d, now), null, "turnState: реплика пользователя — не конец хода");
 	put(rec({ type: "summary", timestamp: "2026-01-01T00:00:00.000Z" }));
 	assert.equal(turnState(d, now), null, "turnState: не message-запись последней — не судим");
+	// Служебные записи дописываются ПОСЛЕ ассистента (context_edit, model_change) и ход не
+	// продолжают. На живом прогоне model_change после упавшего хода ослепил детект: проводник
+	// перестал видеть конец хода и не эскалировал 17+ минут.
+	const book = (t: string) => rec({ type: t, timestamp: "2026-01-01T00:00:10.000Z" });
+	put(asst("stop") + book("context_edit"));
+	assert.deepEqual(turnState(d, now), { agoMs: 600_000, stopReason: "stop" }, "turnState: context_edit после хода не продолжает ход");
+	put(asst("error") + book("model_change") + book("context_edit"));
+	assert.equal(turnState(d, now)?.stopReason, "error", "turnState: несколько служебных записей подряд — причину видно");
+	put(toolres() + book("context_edit"));
+	assert.equal(turnState(d, now), null, "turnState: toolResult + служебная запись — агент работает");
+	put(book("context_edit") + book("model_change"));
+	assert.equal(turnState(d, now), null, "turnState: только служебные записи (ни одного хода) — null");
+	put(asst("stop") + book("context_edit") + '{"type":"message","mess');
+	assert.equal(turnState(d, now), null, "turnState: дописывается строка после служебной — ход идёт");
 	put('{"type":"message","message":{"role":"assist');
 	assert.equal(turnState(d, now), null, "turnState: незаписанная строка (ход пишут сейчас) — null");
 	put(asst("length"));
@@ -1218,6 +1232,21 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	await wdC.tick(C.cwd, hooksC); // второй подряд
 	assert.equal(notedC.length, 1, "мёртвый актёр: второй тик подряд → эскалация, а не ждём hardIdle");
 	assert.ok(/мёртв два тика подряд/.test(notedC[0]) && notedC[0].includes("w9"), "мёртвый актёр: причина называет актёра");
+	// д) нюджев больше дать некому — эскалация в этом же тике, а не через ещё один nuIntervalMs
+	const F = mk("T-t6");
+	const sentF: string[] = [];
+	const notedF: string[] = [];
+	const hooksF = { ...hooksA, sendTo: (_a: Agent, l: string) => sentF.push(l), notify: (t: string) => notedF.push(t), turnAgo: () => H({ agoMs: 600_000, stopReason: "error" }) };
+	const wdF = new Watchdog({ nuIdleMs: 1e9, nuIntervalMs: 1e9, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 100, settledMs: 1, maxNudges: 1 });
+	await wdF.tick(F.cwd, hooksF);
+	await sleepMs(5);
+	await wdF.tick(F.cwd, hooksF); // нюдж №1 (он же последний)
+	assert.equal(sentF.length, 1, "лимит нюджей: первый нюдж отправлен");
+	assert.equal(notedF.length, 0, "лимит нюджей: в тик нюджа не эскалируем");
+	await wdF.tick(F.cwd, hooksF); // следующий тик, interval ещё не истёк (1e9)
+	assert.equal(notedF.length, 1, "лимит нюджей исчерпан: эскалация без ожидания nuIntervalMs");
+	assert.ok(notedF[0].includes("WATCHDOG"), "лимит нюджей: эскалация уведомлена");
+
 	// г) молодой этап: панель только поднята, pi в ней стартует — смерть не судим
 	const D = mk("T-t4");
 	const notedD: string[] = [];

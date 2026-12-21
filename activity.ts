@@ -191,21 +191,26 @@ export function staleDoneNote(stage: string, rows: ActorRow[], staleMs = SNAPSHO
 export function turnState(sessionDir: string, now: number, maxBytes = 65_536): { agoMs: number; stopReason: string } | null {
 	const log = newestSessionTail(sessionDir, maxBytes);
 	if (!log) return null;
-	const lines = log.tail.split("\n");
-	let last = "";
-	for (let i = lines.length - 1; i >= 0; i--)
-		if (lines[i].trim() !== "") {
-			last = lines[i];
-			break;
+	const body = log.tail.split("\n").filter((l) => l.trim() !== "");
+	let rec: { timestamp?: unknown; message?: { role?: unknown; stopReason?: unknown } } | null = null;
+	for (let i = body.length - 1; i >= 0; i--) {
+		let r: { type?: unknown; timestamp?: unknown; message?: { role?: unknown; stopReason?: unknown } };
+		try {
+			r = JSON.parse(body[i]);
+		} catch {
+			// САМАЯ последняя строка не дописана — ход пишут сейчас. Битая строка глубже в хвосте —
+			// обрезанный край чтения (хвост начинается с середины записи), идём дальше.
+			if (i === body.length - 1) return null;
+			continue;
 		}
-	if (last === "") return null;
-	let rec: { type?: unknown; timestamp?: unknown; message?: { role?: unknown; stopReason?: unknown } };
-	try {
-		rec = JSON.parse(last);
-	} catch {
-		return null; // строка дописывается — ход идёт
+		// Служебные записи (context_edit, model_change, …) дописываются ПОСЛЕ ассистента и ход не
+		// продолжают. Требовать «последняя строка = message» означало ослепнуть на живом прогоне:
+		// model_change после упавшего хода выключил детект, и эскалация не пришла вовсе.
+		if (r?.type !== "message") continue;
+		rec = r;
+		break;
 	}
-	if (rec?.type !== "message") return null;
+	if (!rec) return null;
 	const m = rec.message;
 	if (!m || m.role !== "assistant") return null; // toolResult / реплику пользователя не считаем концом хода
 	const reason = typeof m.stopReason === "string" ? m.stopReason : "";
