@@ -29,11 +29,17 @@ export interface Agent {
 	/** ISO-момент занесения в реестр (свип сирот меряет возраст записи); старые записи — без метки. */
 	registeredAt: string | null;
 }
+/** Имя агента — сегмент пути каталога сессий (панель поднимает piPanelCmd, уборка
+ *  снапшотов читает его же): слэш, «.»/«..» выводят за agents/<name>/... Правка одна
+ *  на оба входа: запись в реестр (pipeline_register) и чтение (normalizeAgent). */
+export function agentNameOk(name: string): boolean {
+	return name !== "." && name !== ".." && !/[/\\]/.test(name);
+}
 /** Миграция старого формата реестра ({ pane: "%12" }) в surface. */
 export function normalizeAgent(raw: Record<string, unknown>): Agent | null {
 	const name = typeof raw.name === "string" ? raw.name : null;
 	const role = typeof raw.role === "string" ? raw.role : null;
-	if (!name || !ROLES.includes(role as Role)) return null;
+	if (!name || !agentNameOk(name) || !ROLES.includes(role as Role)) return null;
 	if (raw.surface && typeof raw.surface === "object") return { name, role: role as Role, surface: raw.surface as Surface, registeredAt: typeof raw.registeredAt === "string" ? raw.registeredAt : null };
 	if (typeof raw.pane === "string") return { name, role: role as Role, surface: { kind: "tmux", target: raw.pane }, registeredAt: typeof raw.registeredAt === "string" ? raw.registeredAt : null };
 	return null;

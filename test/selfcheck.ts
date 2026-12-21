@@ -9,8 +9,8 @@ import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
-import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
-import { subagentRows, lastToolFromSession, staleDoneNote, turnState, type ActorRow } from "../activity.ts";
+import { paneLooksAlive, debouncedAlive, deadStreakHit, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
+import { subagentRows, lastToolFromSession, staleDoneNote, noteEligible, turnState, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 import { orphanRows, PANEL_GRACE_MS, PANEL_SWEEP_MAX_CLOSES, type OrphanRow } from "../orphans.ts";
 import { sweepOrphanRows } from "../index.ts";
@@ -73,6 +73,9 @@ assert.ok(migrated && migrated.surface.kind === "tmux" && migrated.surface.targe
 const fresh = normalizeAgent({ name: "arch", role: "planner", surface: { kind: "rpc", model: "m" } });
 assert.ok(fresh && fresh.surface.kind === "rpc");
 assert.equal(normalizeAgent({ name: "bad", role: "hacker" }), null);
+// имя агента — сегмент пути каталога сессий: слэши и «.»/«..» выводят за agents/<name>
+for (const bad of ["a/b", "..", ".", "a\\b"]) assert.equal(normalizeAgent({ name: bad, role: "worker", pane: "%1" }), null, `normalizeAgent: имя «${bad}» отвергнуто`);
+assert.ok(normalizeAgent({ name: "w.1-2", role: "worker", pane: "%1" }), "normalizeAgent: обычное имя с точкой/дефисом принято");
 
 // parseSlices: 2..max объектов {name, brief}
 const sfile = path.join(tmp, "slices.json");
@@ -473,6 +476,17 @@ assert.equal(probe("%b"), false, "tmux: два «мёртв» по %b — мёр
 assert.equal(probe("%a"), false, "tmux: %a тоже во втором «мёртв» — мёртв независимо от %b");
 }
 
+// deadStreakHit — та же семантика на явной карте (общая карта у наблюдения и probedSnap);
+// живая проба вычищает ключ, pipeline_remove вычищает его при удалении панели —
+// после рестарта tmux-сервера id обнуляются, старый streak не должен карать живую панель
+{
+const streaks = new Map<string, number>();
+assert.equal(deadStreakHit(streaks, "%1", false), true, "первое «мёртв» — ещё жив");
+assert.equal(deadStreakHit(streaks, "%1", false), false, "второе подряд — мёртв");
+assert.equal(deadStreakHit(streaks, "%1", true), true, "живая проба — жив");
+assert.equal(streaks.size, 0, "живая проба вычищает ключ");
+}
+
 // команда запуска панели: флаги детей conductor'а — PI_CMDER_ROLE=agent (на лок не
 // претендуют) + --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
 assert.match(piPanelCmd({ boot: "привет" }), /^PI_CMDER_ROLE=agent pi /, "панель не претендует на лок");
@@ -570,6 +584,17 @@ for (const st of ["done", "escalated", "aborted"]) assert.ok(staleDoneNote(st, [
 const fresh2: ActorRow = { who: "w1/tester", doing: "думает", ageSec: 2, stale: false, kind: "subagent" };
 assert.match(staleDoneNote("done", [fresh, fresh2]) ?? "", /^⚠ после завершения активен: w1\/repro · bash \(7 с назад\)$/, "одна лишняя активная — без «и ещё»");
 assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) ?? "", /\) и ещё 2$/, "три активных — свёртка в « и ещё 2»");
+
+// noteEligible: актёр распознаётся по kind/transport строки, а не по имени из реестра —
+// имя актёра «w1/repro» не спутается с подагентом «w1/repro», выгрузка актёра не пустит
+// его tmux-строку в нотку
+const actorTmux: ActorRow = { who: "w1", doing: "жив", ageSec: 0, stale: false, kind: "actor", transport: "tmux" };
+const actorRpc: ActorRow = { who: "w1", doing: "bash", ageSec: 3, stale: false, kind: "actor", transport: "rpc" };
+const actorRpcQuiet: ActorRow = { ...actorRpc, doing: "нет данных" };
+assert.ok(noteEligible(fresh), "подагент — в нотке");
+assert.ok(noteEligible(actorRpc), "rpc-актёр с логом — в нотке");
+assert.ok(!noteEligible(actorTmux), "tmux-актёр — вне нотки (хвост экрана без возраста)");
+assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вне нотки");
 }
 
 // scheduler: tickQueue на фейковом транспорте (без tmux/rpc) — запуск из очереди

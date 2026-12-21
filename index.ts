@@ -16,6 +16,7 @@ import {
 	ESCALATE_FILE,
 	PIPELINE_DIR,
 	ROLES,
+	agentNameOk,
 	atomicWrite,
 	findActiveTasks,
 	isClaiming,
@@ -31,9 +32,9 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, deadStreakHit, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
 import { orphanRows, type OrphanRow } from "./orphans.ts";
-import { lastToolFromSession, staleDoneNote, subagentRows, turnState, type ActorRow } from "./activity.ts";
+import { lastToolFromSession, noteEligible, staleDoneNote, subagentRows, turnState, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
@@ -93,7 +94,11 @@ export default function commander(pi: ExtensionAPI) {
 	// Пробка для наблюдения: на старте панели первые ~секунду в ней оболочка-враппер —
 	// единственный «мёртв» не смерть (runTask проверяет живость на первом же витке).
 	// Одиночный снимок tmuxAlive в pipeline_register сознательно без пробки: там отказ немедленный верен.
-	const tmuxAliveProbed = debouncedAlive(tmuxAlive);
+	// Карта счётчиков одна на все пробы (здесь и probedSnap в pipeline_agents): обе измеряют
+	// один факт, а pipeline_remove вычищает из неё ключ удалённой панели — иначе после рестарта
+	// tmux-сервера id обнуляются и старый streak≥2 выдал бы «МЁРТВ» живой панели сразу.
+	const deadStreaks = new Map<string, number>();
+	const tmuxAliveProbed = debouncedAlive(tmuxAlive, deadStreaks);
 	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAliveProbed(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
 	const sendTo = (a: Agent, line: string, cwd: string) => {
 		if (a.surface.kind === "tmux") {
@@ -310,23 +315,13 @@ export default function commander(pi: ExtensionAPI) {
 		}
 	};
 
-	/** Пробка шапки pipeline_agents: счётчик подряд идущих мёртвых проб по target (та же
-	 *  дисциплина, что у debouncedAlive, но на уже снятом снимке — второго list-panes нет).
-	 *  Одиночное «мёртв» (оболочка-враппер на старте панели, tmux на секунду не ответил) —
-	 *  ещё не смерть: «✗ МЁРТВ» только со второй подряд пробы, иначе модель в первую
-	 *  секунду после pipeline_register дёрнет pipeline_remove dead=true на живой панели.
-	 *  Живая проба сбрасывает счётчик. Без пробки остаются сырые выборки:
-	 *  pipeline_register и pipeline_remove dead=true (см. README, «Мёртвый агент»). */
-	const agentsDeadStreak = new Map<string, number>();
-	const probedSnap = (target: string, snap: { dead: boolean; cmd: string }): boolean => {
-		if (paneLooksAlive(snap.dead, snap.cmd)) {
-			agentsDeadStreak.delete(target);
-			return true;
-		}
-		const streak = (agentsDeadStreak.get(target) ?? 0) + 1;
-		agentsDeadStreak.set(target, streak);
-		return streak < 2;
-	};
+	/** Пробка шапки pipeline_agents: та же карта deadStreaks и та же deadStreakHit, что у
+	 *  наблюдения, но на уже снятом снимке — второго list-panes нет. Одиночное «мёртв»
+	 *  (оболочка-враппер на старте панели, tmux на секунду не ответил) — ещё не смерть:
+	 *  «✗ МЁРТВ» только со второй подряд пробы, как обещано в README. Без пробки остаются
+	 *  сырые выборки: pipeline_register и pipeline_remove dead=true (см. README, «Мёртвый агент»). */
+	const probedSnap = (target: string, snap: { dead: boolean; cmd: string }): boolean =>
+		deadStreakHit(deadStreaks, target, paneLooksAlive(snap.dead, snap.cmd));
 
 	/** Строки активности актёра: сам актёр + его подагенты (снапшоты, которые пишет
 	 *  расширение subagents в каталог сессий актёра). withTail=true (умолчание — обзор
@@ -357,7 +352,7 @@ export default function commander(pi: ExtensionAPI) {
 		}
 		// кто подагента — «w1/repro»: в снапшоте только slug-id, префикс актёра навешиваем здесь
 		return [
-			{ who: a.name, doing, ageSec, stale: false, kind: "subagent" }, // kind один на всех — тип модуля
+			{ who: a.name, doing, ageSec, stale: false, kind: "actor", transport: a.surface.kind },
 			...subagentRows(sessionDir, now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })),
 		];
 	};
@@ -378,22 +373,12 @@ export default function commander(pi: ExtensionAPI) {
 	 *  вообще: в нотке tmux-актёр не участвует (хвост экрана без отметки времени) —
 	 *  отсюда ноль tmux-вызовов и у хука.
 	 *  Если rows переданы (показания, которые pipeline_status уже напечатал) — только
-	 *  фильтруем их: второй читки лога/снапшотов нет, показаний на вызов ровно одни. */
+	 *  фильтруем их по `kind`/`transport` самой строки: второй читки лога/снапшотов нет,
+	 *  показаний на вызов ровно одни, и имя актёра не спутается с именем подагента. */
 	const noteRows = (cwd: string, t: TaskState, now: number, rows?: ActorRow[]): ActorRow[] => {
-		const actorNames = [...new Set(Object.values(t.agents ?? {}))];
-		if (rows) {
-			const kind = new Map<string, Agent["surface"]["kind"]>();
-			for (const name of actorNames) {
-				const a = regAgent(cwd, name);
-				if (a) kind.set(a.name, a.surface.kind);
-			}
-			return rows.filter((r) => {
-				const k = kind.get(r.who); // кто в списке актёров — тот актёр, остальные — подагенты
-				return k === undefined || (k === "rpc" && r.doing !== "нет данных");
-			});
-		}
+		if (rows) return rows.filter(noteEligible);
 		const out: ActorRow[] = [];
-		for (const name of actorNames) {
+		for (const name of [...new Set(Object.values(t.agents ?? {}))]) {
 			const a = regAgent(cwd, name);
 			if (!a) continue;
 			if (a.surface.kind === "tmux") {
@@ -618,6 +603,7 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const role = p.role as Role;
 			if (!ROLES.includes(role)) return text(`Неизвестная роль «${p.role}». Допустимо: ${ROLES.join(", ")}.`);
+			if (!agentNameOk(p.name)) return text(`Имя «${p.name}» не годится: слэши и «.»/«..» запрещены — из имени собирается каталог сессий агента.`);
 			const kind = p.kind ?? (p.pane ? "tmux" : "tmux-split");
 			let surface: Agent["surface"];
 			// bootstrap-строка одна на все kind (раньше была продублирована в двух местах)
@@ -664,7 +650,8 @@ export default function commander(pi: ExtensionAPI) {
 			return text(`Зарегистрирован: ${p.name} (${role}, ${surfaceStr(agent)}). Bootstrap отправлен — проверь ответ «готов».`);
 		},
 		renderCall(args, theme) {
-			const surf = args.kind === "rpc" ? `rpc${args.model ? ` ${args.model}` : ""}` : args.pane ?? "";
+			// без kind и pane дефолт — split (см. description): пустая скобка в_surface врала бы «register w1 → worker ()»
+			const surf = args.kind === "rpc" ? `rpc${args.model ? ` ${args.model}` : ""}` : args.pane ?? (args.kind ?? "split");
 			return new Text(theme.fg("toolTitle", theme.bold("pipeline_register ")) + theme.fg("muted", `${args.name} → ${args.role} (${surf})`));
 		},
 	});
@@ -752,6 +739,9 @@ export default function commander(pi: ExtensionAPI) {
 					}
 				}
 				if (a.surface.kind === "rpc") dropRpc(a.name);
+				// счётчик мёртвых проб этой панели больше не нужен: id панели после рестарта
+				// tmux-сервера может достаться другой, а старый streak≥2 выдал бы её мёртвой
+				if (a.surface.kind === "tmux") deadStreaks.delete(a.surface.target);
 				reg.agents = reg.agents.filter((x) => x.name !== a.name);
 				out.push(`удалён: ${a.name} (${a.role}, ${surfaceStr(a)})`);
 			}

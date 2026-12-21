@@ -101,22 +101,27 @@ export function isAlive(pane: string): boolean {
 	}
 }
 
+/** Один шаг счётчика мёртвых проб: живая проба сбрасывает счётчик и даёт «жив»;
+ *  мёртвая — «ещё жив» только до второй подряд. Чистая функция на переданной карте:
+ *  владелец карты может вычистить ключ цели (напр. pipeline_remove — после рестарта
+ *  tmux-сервера id обнуляются, и старый streak выдал бы «МЁРТВ» живой панели). */
+export function deadStreakHit(streaks: Map<string, number>, target: string, aliveNow: boolean): boolean {
+	if (aliveNow) {
+		streaks.delete(target);
+		return true;
+	}
+	const streak = (streaks.get(target) ?? 0) + 1;
+	streaks.set(target, streak);
+	return streak < 2;
+}
+
 /** Пробка живости: сразу после split-window в панели сидит оболочка-враппер
  *  (pane_current_command обновляется ~раз в секунду), так что одиночное «мёртв»
  *  на старте панели — ещё не смерть. Отвечает «мёртв» только после двух подряд
  *  мёртвых показаний по target; первое «жив» сбрасывает счётчик. Счётчики по
  *  target'ам независимы. Снимок передаётся аргументом — тестируется без tmux. */
-export function debouncedAlive(snapshot: (target: string) => boolean): (target: string) => boolean {
-	const deadStreak = new Map<string, number>();
-	return (target) => {
-		if (snapshot(target)) {
-			deadStreak.delete(target);
-			return true;
-		}
-		const streak = (deadStreak.get(target) ?? 0) + 1;
-		deadStreak.set(target, streak);
-		return streak < 2;
-	};
+export function debouncedAlive(snapshot: (target: string) => boolean, streaks = new Map<string, number>()): (target: string) => boolean {
+	return (target) => deadStreakHit(streaks, target, snapshot(target));
 }
 
 /** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
