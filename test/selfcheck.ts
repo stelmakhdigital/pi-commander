@@ -3,14 +3,14 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
-import { subagentRows, lastToolFromSession, staleDoneNote, type ActorRow } from "../activity.ts";
+import { subagentRows, lastToolFromSession, staleDoneNote, turnState, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 import { orphanRows, PANEL_GRACE_MS, PANEL_SWEEP_MAX_CLOSES, type OrphanRow } from "../orphans.ts";
 import { sweepOrphanRows } from "../index.ts";
@@ -1073,6 +1073,173 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 		kill: (p) => { if (p === "%3") throw new Error("no such pane"); kills3.push(p); },
 	});
 	assert.deepEqual(kills3, ["%4"], "sweep: ошибка killPane на одной панели не останавливает свип");
+}
+
+// turnState: чем закончился последний ход агента (журнал сессий) — быстрый путь watchdog'а для tmux
+{
+	const d = fs.mkdtempSync(path.join(os.tmpdir(), "commander-turn-"));
+	const rec = (o: Record<string, unknown>) => JSON.stringify(o) + "\n";
+	const asst = (stop: string, ts = "2026-01-01T00:00:00.000Z") => rec({ type: "message", timestamp: ts, message: { role: "assistant", stopReason: stop, content: [] } });
+	const toolres = () => rec({ type: "message", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "toolResult", content: [] } });
+	const now = Date.parse("2026-01-01T00:10:00.000Z");
+	const put = (body: string, name = "s.jsonl") => {
+		for (const f of fs.readdirSync(d)) fs.rmSync(path.join(d, f));
+		fs.writeFileSync(path.join(d, name), body);
+	};
+	assert.equal(turnState(path.join(d, "нет-каталога"), now), null, "turnState: каталога нет — не судим");
+	assert.equal(turnState(d, now), null, "turnState: пустой каталог — null");
+	put("не jsonl", "readme.txt");
+	assert.equal(turnState(d, now), null, "turnState: в каталоге нет .jsonl — null");
+	put("");
+	assert.equal(turnState(d, now), null, "turnState: пустой журнал — null");
+	put(asst("stop"));
+	assert.deepEqual(turnState(d, now), { agoMs: 600_000, stopReason: "stop" }, "turnState: завершённый ход — возраст от timestamp записи");
+	assert.equal(turnState(d, now + 1000)?.agoMs, 601_000, "turnState: возраст считается от now");
+	put(asst("stop") + toolres());
+	assert.equal(turnState(d, now), null, "turnState: после хода — toolResult, агент работает");
+	// toolResult с чужим stopReason (защита: роль важнее причины — ход продолжается, а не кончился)
+	put(rec({ type: "message", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "toolResult", stopReason: "stop", content: [] } }));
+	assert.equal(turnState(d, now), null, "turnState: toolResult со stopReason — не конец хода, роль важнее");
+	put(asst("toolUse"));
+	assert.equal(turnState(d, now), null, "turnState: stopReason=toolUse — ход идёт");
+	assert.equal(turnState(d, now)?.stopReason, undefined, "turnState: toolUse не отдаёт причину");
+	put(rec({ type: "message", timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: [] } }));
+	assert.equal(turnState(d, now), null, "turnState: реплика пользователя — не конец хода");
+	put(rec({ type: "summary", timestamp: "2026-01-01T00:00:00.000Z" }));
+	assert.equal(turnState(d, now), null, "turnState: не message-запись последней — не судим");
+	put('{"type":"message","message":{"role":"assist');
+	assert.equal(turnState(d, now), null, "turnState: незаписанная строка (ход пишут сейчас) — null");
+	put(asst("length"));
+	assert.equal(turnState(d, now)?.stopReason, "length", "turnState: ход обрезан лимитом вывода");
+	put(asst("error"));
+	assert.equal(turnState(d, now)?.stopReason, "error", "turnState: ход упал (сеть/провайдер)");
+	put(asst("stop", "2026-06-01T00:00:00.000Z"));
+	assert.equal(turnState(d, now)?.agoMs, 0, "turnState: метка из будущего — считаем свежим, не отрицательным");
+	put(rec({ type: "message", message: { role: "assistant", stopReason: "stop", content: [] } }));
+	{
+		// записи без timestamp нет → берём mtime файла: меряем реальным now (фиксированный `now`
+		// этого блока лежит в прошлом, и возраст был бы отрицательным — clamp дал бы 0)
+		const realNow = Date.now();
+		const st = turnState(d, realNow)!;
+		assert(Math.abs(st.agoMs - (realNow - fs.statSync(path.join(d, "s.jsonl")).mtimeMs)) < 2000, "turnState: без timestamp — fallback на mtime файла");
+		assert(st.stopReason === "stop", "turnState: fallback не теряет причину");
+	}
+	put(asst("stop"), "a-old.jsonl");
+	fs.writeFileSync(path.join(d, "b-new.jsonl"), asst("length"));
+	{
+		const old = new Date("2020-01-01T00:00:00Z");
+		fs.utimesSync(path.join(d, "a-old.jsonl"), old, old); // старый файл нарочно старше
+		assert.equal(turnState(d, now)?.stopReason, "length", "turnState: берётся самый свежий .jsonl");
+	}
+	put("мусорная строка\n" + asst("stop"));
+	assert.equal(turnState(d, now)?.stopReason, "stop", "turnState: хвост начинается с битрой строки — последняя читается");
+}
+
+// PIPELINE_DIR: состояние вне проекта (обновление пакета pi стирает .pi/ вместе с задачами)
+{
+	const saved = process.env.PI_PIPELINE_DIR;
+	const cwdA = path.join(os.tmpdir(), "commander-home-A");
+	const cwdB = path.join(os.tmpdir(), "commander-home-B");
+	delete process.env.PI_PIPELINE_DIR;
+	assert.equal(PIPELINE_DIR(cwdA), path.join(cwdA, ".pi", "pipeline"), "PIPELINE_DIR: без env — .pi/pipeline проекта");
+	process.env.PI_PIPELINE_DIR = "относительный/путь";
+	assert.equal(PIPELINE_DIR(cwdA), path.join(cwdA, ".pi", "pipeline"), "PIPELINE_DIR: относительный env игнорируется");
+	process.env.PI_PIPELINE_DIR = "/tmp/commander-state";
+	const a1 = PIPELINE_DIR(cwdA);
+	assert(a1.startsWith("/tmp/commander-state" + path.sep) && a1.includes("commander-home-A"), `PIPELINE_DIR: env + подкаталог проекта — ${a1}`);
+	assert.equal(a1, PIPELINE_DIR(cwdA), "PIPELINE_DIR: один проект — стабильный путь");
+	assert.notEqual(a1, PIPELINE_DIR(cwdB), "PIPELINE_DIR: разные проекты на один env — разные корни");
+	assert.notEqual(path.basename(a1), path.basename(PIPELINE_DIR(cwdB)), "PIPELINE_DIR: подкаталоги проектов не сталкиваются");
+	if (saved === undefined) delete process.env.PI_PIPELINE_DIR;
+	else process.env.PI_PIPELINE_DIR = saved;
+}
+
+// watchdog tmux: ход завершился (length/error), done-файла нет → нюдж без 15-минутного idle-порога
+{
+	const mk = (id: string) => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "commander-twd-"));
+		const dir = path.join(cwd, ".pi", "pipeline", id);
+		fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+		const task: TaskState = { id, dir, base_head: null, cwd, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w9" }, started_at: "", stage_started_at: new Date().toISOString() };
+		fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(task));
+		return { cwd, dir, task };
+	};
+	const tactor: Agent = { name: "w9", role: "worker", surface: { kind: "tmux", target: "%9" }, registeredAt: null };
+	const H = (o: Partial<{ agoMs: number; stopReason: string } | null> & object = {}) => o as { agoMs: number; stopReason?: string } | null;
+	// а) обрезанный лимитом вывод: нюдж с явной инструкцией «маленькими шагами», затем эскалация
+	const A = mk("T-t1");
+	let turnA: { agoMs: number; stopReason?: string } | null = null;
+	let aliveA = true;
+	const sentA: string[] = [];
+	const notedA: string[] = [];
+	const hooksA = { alive: () => aliveA, sendTo: (_a: Agent, l: string) => sentA.push(l), notify: (t: string) => notedA.push(t), settledAgo: () => null as number | null, turnAgo: () => turnA, sessionDir: () => null, actors: () => [tactor], plannerOf: () => null };
+	const wdA = new Watchdog({ nuIdleMs: 1e9, nuIntervalMs: 0, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 100, settledMs: 1, maxNudges: 2 });
+	await wdA.tick(A.cwd, hooksA); // инициализация наблюдения
+	await sleepMs(5);
+	turnA = H({ agoMs: 10, stopReason: "length" });
+	await wdA.tick(A.cwd, hooksA);
+	assert.equal(sentA.length, 0, "tmux-ход: только что завершился (< settleStuckMs) — не нюджим");
+	turnA = H({ agoMs: 5000, stopReason: "length" });
+	await wdA.tick(A.cwd, hooksA);
+	assert.equal(sentA.length, 1, "tmux-ход: length без done-файла → нюдж, не дожидаясь idle-порога");
+	assert.ok(sentA[0].includes("ЛИМИТЕ ВЫВОДА") && sentA[0].includes("маленькими шагами"), "tmux-ход: нюдж про лимит вывода объясняет, что делать");
+	turnA = H({ agoMs: 5000, stopReason: "error" });
+	await wdA.tick(A.cwd, hooksA);
+	assert.equal(sentA.length, 2, "tmux-ход: нюдж №2");
+	assert.ok(sentA[1].includes("ошибкой"), "tmux-ход: нюдж про ошибку хода отличается от «length»");
+	await wdA.tick(A.cwd, hooksA);
+	assert.equal(notedA.length, 1, "tmux-ход: нюджи исчерпаны → эскалация");
+	assert.ok(notedA[0].includes("WATCHDOG") && /завершил turn/.test(notedA[0]), "tmux-ход: эскалация названа завершённым ходом");
+	assert.equal(readState(A.cwd, "T-t1")?.stage, "escalated", "tmux-ход: эскалация записана на диск");
+	// б) done-файл есть — ход завершился честно, трогать нечего
+	const B = mk("T-t2");
+	fs.writeFileSync(path.join(B.dir, "round-1", "done-worker"), "");
+	const sentB: string[] = [];
+	const notedB: string[] = [];
+	const hooksB = { ...hooksA, sendTo: (_a: Agent, l: string) => sentB.push(l), notify: (t: string) => notedB.push(t), turnAgo: () => H({ agoMs: 600_000, stopReason: "stop" }) };
+	const wdB = new Watchdog({ nuIdleMs: 0, nuIntervalMs: 0, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 100, settledMs: 1, maxNudges: 2 });
+	await wdB.tick(B.cwd, hooksB);
+	await sleepMs(5);
+	await wdB.tick(B.cwd, hooksB);
+	assert.equal(sentB.length, 0, "tmux-ход: done-файл есть — ни нюджа, ни эскалации");
+	// в) актёр этапа мёртв: эскалация со второго подряд тика, одиночный сбой — нет
+	const C = mk("T-t3");
+	let aliveC = false;
+	const sentC: string[] = [];
+	const notedC: string[] = [];
+	const hooksC = { ...hooksA, alive: () => aliveC, sendTo: (_a: Agent, l: string) => sentC.push(l), notify: (t: string) => notedC.push(t), turnAgo: () => null };
+	const wdC = new Watchdog({ nuIdleMs: 1e9, nuIntervalMs: 0, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 100, settledMs: 1, maxNudges: 2 });
+	await wdC.tick(C.cwd, hooksC);
+	await sleepMs(150);
+	await wdC.tick(C.cwd, hooksC); // первый тик, видящий смерть — только запоминаем
+	assert.equal(notedC.length, 0, "мёртвый актёр: первый тик не эскалирует (одиночный сбой замера)");
+	assert.equal(sentC.length, 0, "мёртвый актёр: мёртвому не нюджим");
+	await wdC.tick(C.cwd, hooksC); // второй подряд
+	assert.equal(notedC.length, 1, "мёртвый актёр: второй тик подряд → эскалация, а не ждём hardIdle");
+	assert.ok(/мёртв два тика подряд/.test(notedC[0]) && notedC[0].includes("w9"), "мёртвый актёр: причина называет актёра");
+	// г) молодой этап: панель только поднята, pi в ней стартует — смерть не судим
+	const D = mk("T-t4");
+	const notedD: string[] = [];
+	const hooksD = { ...hooksC, notify: (t: string) => notedD.push(t) };
+	const wdD = new Watchdog({ nuIdleMs: 1e9, nuIntervalMs: 0, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 1e9, settledMs: 1, maxNudges: 2 });
+	await wdD.tick(D.cwd, hooksD);
+	await sleepMs(5);
+	await wdD.tick(D.cwd, hooksD);
+	await wdD.tick(D.cwd, hooksD);
+	assert.equal(notedD.length, 0, "молодой этап: мёртвую панель в первые секунды не эскалируем");
+	// д) состояние задачи потеряно (обновление пакета стёрло .pi/) — один громкий сигнал, не тишина
+	const E = mk("T-t5");
+	const notedE: string[] = [];
+	const hooksE = { ...hooksA, notify: (t: string) => notedE.push(t), turnAgo: () => null };
+	const wdE = new Watchdog({ nuIdleMs: 1e9, nuIntervalMs: 0, hardIdleMs: 1e9, stageHardMs: 1e9, recentWindow: 10, settleStuckMs: 1e9, settledMs: 1, maxNudges: 2 });
+	await wdE.tick(E.cwd, hooksE); // наблюдаем задачу
+	await sleepMs(5);
+	fs.rmSync(path.join(E.cwd, ".pi", "pipeline", "T-t5"), { recursive: true, force: true }); // каталог задачи стёрли
+	await wdE.tick(E.cwd, hooksE);
+	assert.equal(notedE.length, 1, "потеря состояния: уведомление, а не молчание");
+	assert.ok(notedE[0].includes("T-t5") && notedE[0].includes("PI_PIPELINE_DIR"), "потеря состояния: называет задачу и выход");
+	await wdE.tick(E.cwd, hooksE);
+	assert.equal(notedE.length, 1, "потеря состояния: без повтора каждый тик");
 }
 
 console.log("selfcheck: OK");

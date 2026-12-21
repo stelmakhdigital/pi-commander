@@ -16,6 +16,11 @@
  * считается — защита от «пинг-понга» (агент по кругу правит одно и то же).
  * rpc-актёр: «turn уже завершился» (agent_settled), а done-файла нет — самый частый
  * стоп («забыл финальный шаг»): нюдж уходит по settleStuckMs, не дожидаясь idle-порога.
+ * Тот же быстрый путь работает и для tmux-панелей: конец хода читается из последней записи
+ * журнала сессий (hook `turnAgo`), а `stopReason=length`/`error` попадает в текст нюджа —
+ * иначе обрезанный лимитом вывод молчит до 15-минутного idle-порога.
+ * Актёр этапа мёртв (панель закрыта / pi вышел) два тика подряд — эскалация сразу, ждать
+ * hardIdleMs нечего: финального шага не будет ни при каком прогрессе файлов.
  * read-loop (rpc): хвост сессии (jsonl) без единого изменяющего tool-вызова и с одним
  * и тем же действием ≥ 6× в окне 30 — зацикливание ловится сразу (nudge/эскалация
  * не ждут idle-порогов), например «по кругу читает инструкции из файла».
@@ -25,7 +30,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { findActiveTasks, isActive, MAX_QA_PER_STAGE, parseSlices, readEscalation, readState, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
+import { findActiveTasks, isActive, MAX_QA_PER_STAGE, parseSlices, PIPELINE_DIR, readEscalation, readState, requestEscalation, saveState, type Agent, type TaskState } from "./state.ts";
 import { statusSig } from "./git.ts";
 import { formatPaneTail } from "./tmux.ts";
 
@@ -80,6 +85,10 @@ export interface WatchdogHooks {
 	notify: (t: string) => void;
 	/** rpc-актёр: сколько мг назад завершился его turn (null — turn идёт или неизвестно, tmux). */
 	settledAgo: (a: Agent) => number | null;
+	/** Завершённый последний ход актёра по любому транспорту: возраст и `stopReason`
+	 *  ("length" — обрезало лимитом вывода, "error" — упал). null — ход идёт / данных нет.
+	 *  Для tmux это единственный источник: события agent_settled у панели нет. */
+	turnAgo?: (t: TaskState, a: Agent) => { agoMs: number; stopReason?: string } | null;
 	/** Каталог сессий rpc-агента (для детекта зацикливания по tool-вызовам). tmux — null. */
 	sessionDir: (t: TaskState, a: Agent) => string | null;
 	/** Актуальные актёры задачи (по текущему stage; sliced round 1 — slice-агенты). */
@@ -278,6 +287,11 @@ interface WdTask {
 	lastChangeAt: number;
 	nudges: number;
 	lastNudgeAt: number;
+	/** Актёры, виденные мёртвыми ПРОШЛЫМ тиком: эскалация только со второго подряд тика. */
+	deadSeen: string[];
+	/** Каталог задачи на момент начала наблюдения: потеря состояния ищем по нему, а не по
+	 *  `<cwd>/.pi/pipeline/<id>` — один Watchdog может наблюдать задачи разных проектов. */
+	dir: string;
 }
 
 export class Watchdog {
@@ -299,6 +313,18 @@ export class Watchdog {
 			const now = Date.now();
 			const active = findActiveTasks(cwd);
 			const ids = new Set(active.map((t) => t.id));
+			// Состояние задачи исчезло из-под наблюдателя: тик её видел, а каталога задачи больше нет
+			// (завершённая/снятняя задача остаётся на диске — сюда она попасть не может). Типичная
+			// причина — проект является установочным каталогом пакета: pi обновляет пакеты через
+			// reset --hard и чистит untracked, с .pi/ унося реестр, задачи и логи сессий агентов.
+			// Молчать хуже шума: агенты продолжают работу, а проводник уже ничего о них не знает.
+			const lost = [...this.st.entries()].filter(([id, w]) => !ids.has(id) && !fs.existsSync(w.dir)).map(([id]) => id);
+			if (lost.length && !this.lostNotified) {
+				this.lostNotified = true;
+				h.notify(
+					`[commander] watchdog: состояние pipeline потеряно — каталог задач ${PIPELINE_DIR(cwd)} больше не содержит ${lost.join(", ")}. Если этот проект — установочный каталог пакета pi, его перезаписало обновление пакета. Задачу придётся перезапустить; чтобы состояние не зависело от git-операций проекта, задайте абсолютный PI_PIPELINE_DIR.`,
+				);
+			} else if (active.length) this.lostNotified = false;
 			for (const k of [...this.st.keys()]) if (!ids.has(k)) this.st.delete(k);
 			for (const t of active) {
 				if (readEscalation(t)) continue;
@@ -318,13 +344,15 @@ export class Watchdog {
 		}
 	}
 	private errSeen = new Set<string>();
+	/** Потеря состояния сообщается один раз, пока не появятся наблюдаемые задачи. */
+	private lostNotified = false;
 
 	private async tickTask(t: TaskState, h: WatchdogHooks, now: number): Promise<void> {
 		const key = `${t.stage}:${t.round}`;
 		let w = this.st.get(t.id);
 		const sig = await taskSignature(t);
 		if (!w || w.key !== key) {
-			this.st.set(t.id, { key, recent: [sig], lastChangeAt: now, nudges: 0, lastNudgeAt: 0 });
+			this.st.set(t.id, { key, recent: [sig], lastChangeAt: now, nudges: 0, lastNudgeAt: 0, deadSeen: [], dir: t.dir });
 			return; // новый этап — наблюдать с чистого листа
 		}
 		const fresh = !w.recent.includes(sig);
@@ -339,6 +367,18 @@ export class Watchdog {
 		const idle = now - w.lastChangeAt;
 		const age = t.stage_started_at ? now - Date.parse(t.stage_started_at) : 0;
 		const mins = Math.round(idle / 60000);
+
+		// 0) актёр этапа мёртв (панель закрыта или pi в ней вышел): финального шага не будет,
+		// и ждать hardIdleMs нечего. Решение со второго подряд тика — одиночный сбой tmux-замера
+		// не должен эскалировать. Молодой этап не судим: панель только поднята, pi в ней стартует
+		// с оболочкой-враппером, и `alive` ещё говорит «нет».
+		const dead = h.actors(t).filter((a) => !h.alive(a));
+		const deadAgain = dead.find((a) => w.deadSeen.includes(a.name));
+		w.deadSeen = dead.map((a) => a.name);
+		if (deadAgain && idle >= this.C.settleStuckMs) {
+			this.escalate(t, h, `актёр ${deadAgain.name} (${deadAgain.role}) этапа ${t.stage} мёртв два тика подряд — панель закрыта или pi в ней вышел`);
+			return;
+		}
 
 		// 1) авто-эскалация
 		if (idle >= this.C.hardIdleMs || age >= this.C.stageHardMs) {
@@ -383,7 +423,7 @@ export class Watchdog {
 					return;
 				}
 				try {
-					h.sendTo(stuck.actor, this.nudgeLine(t, stuck.actor, stuck.m, mins, true));
+					h.sendTo(stuck.actor, this.nudgeLine(t, stuck.actor, stuck.m, mins, stuck.stopReason ?? true));
 					w.nudges++;
 					w.lastNudgeAt = now;
 				} catch {}
@@ -411,14 +451,16 @@ export class Watchdog {
 		return null;
 	}
 
-	/** Актёр, у которого turn давно завершён, а done-файла нет (rpc; tmux — settledAgo null). */
-	private settledActor(t: TaskState, h: WatchdogHooks): { actor: Agent; m: Markers; settledMin: number } | null {
+	/** Актёр, у которого ход давно завершён, а done-файла нет. rpc — по `agent_settled`,
+	 *  tmux — по последней записи журнала сессий (`turnAgo`); данных нет или ход идёт — не судим. */
+	private settledActor(t: TaskState, h: WatchdogHooks): { actor: Agent; m: Markers; settledMin: number; stopReason?: string } | null {
 		for (const a of h.actors(t)) {
-			const age = h.settledAgo(a);
-			if (age === null || age < this.C.settleStuckMs || !h.alive(a)) continue;
+			const settled = h.settledAgo(a);
+			const turn = h.turnAgo?.(t, a) ?? (settled === null ? null : { agoMs: settled });
+			if (!turn || turn.agoMs < this.C.settleStuckMs || !h.alive(a)) continue;
 			const m = markersFor(t, a);
 			if (!m || fs.existsSync(m.done)) continue;
-			return { actor: a, m, settledMin: Math.round(age / 60000) };
+			return { actor: a, m, settledMin: Math.round(turn.agoMs / 60000), stopReason: turn.stopReason };
 		}
 		return null;
 	}
@@ -465,23 +507,33 @@ export class Watchdog {
 		for (const a of h.actors(t)) {
 			const m = markersFor(t, a);
 			if (!m || fs.existsSync(m.done) || !h.alive(a)) continue;
+			const turn = h.turnAgo?.(t, a);
+			const ended = turn ? (turn.stopReason ?? turn.agoMs > this.C.settledMs) : (h.settledAgo(a) ?? 0) > this.C.settledMs;
 			try {
-				h.sendTo(a, this.nudgeLine(t, a, m, mins, (h.settledAgo(a) ?? 0) > this.C.settledMs));
+				h.sendTo(a, this.nudgeLine(t, a, m, mins, ended));
 				sent = true;
 			} catch {}
 		}
 		return sent;
 	}
 
-	private nudgeLine(t: TaskState, a: Agent, m: Markers, mins: number, settled: boolean): string {
+	private nudgeLine(t: TaskState, a: Agent, m: Markers, mins: number, ended: string | boolean): string {
+		// «чем именно кончился ход» меняет рекомендацию: обрезанный лимитом вывод и упавший
+		// запрос требуют разных действий, а общий текст «создай done-файл» на них не работает.
+		const endedNote =
+			ended === "length"
+				? " Твой последний ход оборвался на ЛИМИТЕ ВЫВОДА (stopReason=length): дальше — маленькими шагами, одна правка файла за tool-вызов, reasoning минимум."
+				: ended === "error"
+					? " Твой последний ход завершился ошибкой (stopReason=error, чаще всего сеть до провайдера): повтори последнее действие и сразу зафиксируй результат."
+					: ended
+						? " Твой turn уже завершён, но done-файла нет — pipeline ждёт его."
+						: "";
 		const exits =
 			a.role === "worker" && m.ask
 				? `1) работа выполнена — создай ${m.done}; 2) нужно решение архитектора — напиши вопросы в ${m.ask}; 3) продолжаешь работу — продолжай, но БЕЗ повторения одних и тех же действий.`
 				: a.role === "planner"
 				  ? `1) запиши результат этапа в ${m.artifact} и создай ${m.done}; 2) не можешь продолжить — зафиксируй причину там же И всё равно создай ${m.done} (цикл остановится, человек посмотрит).`
 				  : `1) напиши валидный JSON в ${m.artifact} и создай ${m.done}; 2) не можешь оценить — verdict "blocked" с причиной в notes + ${m.done}.`;
-		return `[pipeline ${t.id} R${t.round} → ${a.role} ⚠ watchdog] ${mins} мин без нового прогресса (изменений в репо/артефактах не видно).${
-			settled ? " Твой turn уже завершён, но done-файла нет — pipeline ждёт его." : ""
-		} Выбери: ${exits} Без реакции задача будет автоматически эскалирована.`;
+		return `[pipeline ${t.id} R${t.round} → ${a.role} ⚠ watchdog] ${mins} мин без нового прогресса (изменений в репо/артефактах не видно).${endedNote} Выбери: ${exits} Без реакции задача будет автоматически эскалирована.`;
 	}
 }

@@ -33,7 +33,7 @@ import {
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
 import { isAlive as tmuxAlive, capturePane, debouncedAlive, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
 import { orphanRows, type OrphanRow } from "./orphans.ts";
-import { lastToolFromSession, staleDoneNote, subagentRows, type ActorRow } from "./activity.ts";
+import { lastToolFromSession, staleDoneNote, subagentRows, turnState, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
 import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
@@ -246,6 +246,26 @@ export default function commander(pi: ExtensionAPI) {
 		if (t.stage === "worker") return [regAgent(cwd, t.agents?.worker)].filter((a): a is Agent => !!a);
 		return [regAgent(cwd, t.agents?.planner)].filter((a): a is Agent => !!a); // decompose
 	};
+	/** Каталог сессий актёра: панель conductor'а (--session-dir) — свой, чужая панель — null
+	 *  (её логи не наши); slice-агент — каталог задачи; остальные — rpc. Общий для read-loop
+	 *  детекта и «чем закончился ход» — путь один, иначе watchdog судил бы по разным местам. */
+	const wdSessionDir = (cwd: string, t: TaskState, a: Agent): string | null => {
+		if (a.surface.kind === "tmux") {
+			// панель, поднятая conductor'ом (--session-dir), — каталог есть; чужая панель (kind=tmux) — null
+			const d = panelSessionDir(cwd, a.name);
+			return fs.existsSync(d) ? d : null;
+		}
+		if (a.name.includes("/")) return path.join(t.dir, "sessions", a.name.split("/").pop()!); // slice-агент
+		return rpcSessionDir(cwd, a.name);
+	};
+	/** Завершённый ход актёра по журналу его сессий: tmux-панели больше негде узнать,
+	 *  что агент замолчал (обрезанный лимитом вывод, ошибка провайдера). null — хода нет,
+	 *  ход идёт или каталога сессий нет (чужая панель, поднятая не conductor'ом). */
+	const turnAgoOf = (cwd: string, t: TaskState, a: Agent): { agoMs: number; stopReason?: string } | null => {
+		const d = wdSessionDir(cwd, t, a);
+		return d ? turnState(d, Date.now()) : null;
+	};
+
 	const WD = wdConfig(); // пороги c учётом env PI_CMDER_*
 	const wd = new Watchdog();
 	const wdTimer = setInterval(() => {
@@ -264,15 +284,8 @@ export default function commander(pi: ExtensionAPI) {
 				const s = rpcAgents.get(a.name)?.lastSettledAt;
 				return s ? Date.now() - Date.parse(s) : null;
 			},
-			sessionDir: (t, a) => {
-				if (a.surface.kind === "tmux") {
-					// панель, поднятая conductor'ом (--session-dir), — каталог есть; чужая панель (kind=tmux) — null
-					const d = panelSessionDir(cwd, a.name);
-					return fs.existsSync(d) ? d : null;
-				}
-				if (a.name.includes("/")) return path.join(t.dir, "sessions", a.name.split("/").pop()!); // slice-агент
-				return rpcSessionDir(cwd, a.name);
-			},
+			turnAgo: (t, a) => turnAgoOf(cwd, t, a),
+			sessionDir: (t, a) => wdSessionDir(cwd, t, a),
 			actors: (t) => wdActors(cwd, t),
 			plannerOf: (t) => regAgent(cwd, t.agents?.planner) ?? null,
 			// чей экран есть — решает вызывающий код (watchdog про транспорты не знает);

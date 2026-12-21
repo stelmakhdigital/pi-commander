@@ -95,9 +95,12 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
  *  ISO-`timestamp` ЗАПИСИ последнего toolCall (в session jsonl v3 метка есть у каждой записи);
  *  любая допись (например, финальный ответ) двигает mtime файла, а не метку toolCall —
  *  по нему возраст был бы враньём. `mtimeMs` файла — fallback, только если у записи метки нет. */
-export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
+/** Самый свежий `.jsonl` каталога сессий и его хвост (maxBytes с конца). null — каталога или
+ *  файлов нет, либо по пути гонка (файл удалили между readdir и open). mtimeMs — fallback для
+ *  записей без ISO-`timestamp`. Общая основа «чем занят» и «чем закончился ход»: читают одно и то же. */
+function newestSessionTail(sessionDir: string, maxBytes: number): { tail: string; mtimeMs: number } | null {
 	let latest: string | null = null;
-	let mtime = -1;
+	let mtimeMs = -1;
 	let logNames: string[];
 	try {
 		logNames = fs.readdirSync(sessionDir);
@@ -112,13 +115,12 @@ export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 
 		} catch {
 			continue;
 		}
-		if (m > mtime) {
-			mtime = m;
+		if (m > mtimeMs) {
+			mtimeMs = m;
 			latest = path.join(sessionDir, e);
 		}
 	}
 	if (!latest) return null;
-	let tail = "";
 	try {
 		const size = fs.statSync(latest).size;
 		const start = Math.max(0, size - maxBytes);
@@ -126,13 +128,20 @@ export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 
 		try {
 			const buf = Buffer.alloc(size - start);
 			fs.readSync(fd, buf, 0, buf.length, start);
-			tail = buf.toString("utf8");
+			return { tail: buf.toString("utf8"), mtimeMs };
 		} finally {
 			fs.closeSync(fd);
 		}
 	} catch {
 		return null;
 	}
+}
+
+export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 262_144): { doing: string; ageSec: number } | null {
+	const log = newestSessionTail(sessionDir, maxBytes);
+	if (!log) return null;
+	const tail = log.tail;
+	const mtime = log.mtimeMs;
 	let doing: string | null = null;
 	let recTs: number | null = null; // метка последней toolCall-записи; null — метки нет, fallback на mtime
 	for (const line of tail.split("\n")) {
@@ -168,4 +177,39 @@ export function staleDoneNote(stage: string, rows: ActorRow[], staleMs = SNAPSHO
 	const r = active[0];
 	const rest = active.length - 1;
 	return `⚠ после завершения активен: ${r.who} · ${r.doing} (${r.ageSec} с назад)` + (rest >= 2 ? ` и ещё ${rest}` : "");
+}
+
+/** Чем закончился последний ход агента. У tmux-агента нет события `agent_settled`, и молчание
+ *  «агент жив, панель жива, а финального done-файла не будет никогда» видно только отсюда:
+ *  смотрим ПОСЛЕДНЮЮ запись журнала сессий. Ассистент с `stopReason` ≠ `toolUse` — ход завершён
+ *  (возраст от ISO-`timestamp` записи, `mtimeMs` файла — fallback); `toolResult`, пользовательское
+ *  сообщение или `toolUse` — ход идёт; последняя строка не разбирается (пишется прямо сейчас) —
+ *  тоже «идёт». null — журнала нет / читать нечего / ход идёт (не судим).
+ *  `stopReason: "length"` — ход обрезало лимитом вывода (агент замолкает посреди плана),
+ *  `"error"` — упал (сеть, лимит провайдера). Отрицательный возраст (метка из будущего) = 0:
+ *  считаем свежим, ложного простоя не заводим. */
+export function turnState(sessionDir: string, now: number, maxBytes = 65_536): { agoMs: number; stopReason: string } | null {
+	const log = newestSessionTail(sessionDir, maxBytes);
+	if (!log) return null;
+	const lines = log.tail.split("\n");
+	let last = "";
+	for (let i = lines.length - 1; i >= 0; i--)
+		if (lines[i].trim() !== "") {
+			last = lines[i];
+			break;
+		}
+	if (last === "") return null;
+	let rec: { type?: unknown; timestamp?: unknown; message?: { role?: unknown; stopReason?: unknown } };
+	try {
+		rec = JSON.parse(last);
+	} catch {
+		return null; // строка дописывается — ход идёт
+	}
+	if (rec?.type !== "message") return null;
+	const m = rec.message;
+	if (!m || m.role !== "assistant") return null; // toolResult / реплику пользователя не считаем концом хода
+	const reason = typeof m.stopReason === "string" ? m.stopReason : "";
+	if (reason === "" || reason === "toolUse") return null; // ещё работает
+	const t = typeof rec.timestamp === "string" ? Date.parse(rec.timestamp) : NaN;
+	return { agoMs: Math.max(0, now - (Number.isFinite(t) ? t : log.mtimeMs)), stopReason: reason };
 }

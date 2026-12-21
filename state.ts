@@ -10,6 +10,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { branchDelete, commitAll, merge, sliceBranch, worktreeAdd, worktreeRemove } from "./git.ts";
 import { formatPaneTail } from "./tmux.ts";
 
@@ -74,7 +75,25 @@ export interface TaskState {
 	stage_started_at?: string;
 }
 
-export const PIPELINE_DIR = (cwd: string) => path.join(cwd, ".pi", "pipeline");
+/**
+ * Корень состояния pipeline: реестр, протокол, задачи, каталоги сессий агентов.
+ * По умолчанию PROJECT/.pi/pipeline. PI_PIPELINE_DIR (абсолютный путь) уносит состояние наружу:
+ * если проект является установочным каталогом пакета pi, обновление пакета делает git fetch +
+ * reset --hard и чистит untracked — вместе с .pi/ стираются посреди прогона реестр, задачи и
+ * логи сессий агентов, и watchdog остаётся без глаз (проверено на живом прогоне).
+ * Внутри — подкаталог на проект (имя + sha1 cwd), чтобы два проекта, согласованных на одну
+ * переменную, не ели чужие задачи и не дёргали чужих агентов.
+ * Относительное значение игнорируется: относительный путь от разных проектов дал бы разные
+ * корни, а выглядело бы как потерянные задачи.
+ */
+export function PIPELINE_DIR(cwd: string): string {
+	const env = process.env.PI_PIPELINE_DIR?.trim();
+	if (env && path.isAbsolute(env)) {
+		const abs = path.resolve(cwd);
+		return path.join(env, path.basename(abs) || "root", createHash("sha1").update(abs).digest("hex").slice(0, 8));
+	}
+	return path.join(cwd, ".pi", "pipeline");
+}
 
 /** Каталог сессий панели, поднятой conductor'ом (kind=tmux-auto/split): сосед
  *  rpcSessionDir — watchdog читает логи tool-вызовов и у tmux-агентов. */
