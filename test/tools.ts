@@ -155,6 +155,29 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	snap4("quiet-y", { agentActive: true, turnActive: true }, 70_000); // второй снапшот — просроченный
 	const ag2 = await out4("pipeline_agents", {});
 	assert.match(ag2, /w1\/quiet-y · думает · 70 с назад · снапшот молчит/, "просроченный снапшот помечен словами спека");
+	// slice-воркеров в реестре нет (in-memory rpc на время задачи) — их строки читаются
+	// из каталога сессий задачи; убитый при abort слайс с доламывающим подагентом
+	// обязан быть виден в нотке на терминальном этапе
+	{
+		const sdir = path.join(cwd4, ".pi", "pipeline", "T-slice");
+		fs.mkdirSync(path.join(sdir, "round-1"), { recursive: true });
+		const at = new Date(Date.now() - 120_000).toISOString();
+		const ts: TaskState = { id: "T-slice", dir: sdir, base_head: null, cwd: cwd4, round: 1, stage: "done", max_rounds: 3, history: [], agents: { worker: "w1" }, mode: "sliced", started_at: at, stage_started_at: at };
+		fs.writeFileSync(path.join(sdir, "spec.md"), "# s\n## Критерии приёмки\n- x\n");
+		fs.writeFileSync(path.join(sdir, "state.json"), JSON.stringify(ts));
+		const sd = path.join(sdir, "sessions", "sa");
+		fs.mkdirSync(sd, { recursive: true });
+		fs.writeFileSync(path.join(sd, "s.jsonl"), JSON.stringify({ timestamp: new Date().toISOString(), message: { content: [{ type: "toolCall", name: "read", arguments: { path: "a" } }] } }) + "\n");
+		const sp = path.join(sd, "artifacts", "p1", "probe-z.activity.json");
+		fs.mkdirSync(path.dirname(sp), { recursive: true });
+		fs.writeFileSync(sp, JSON.stringify({ v: 1, childId: "probe-z", ts: Date.now() - 3_000, toolActive: true, toolName: "bash", agentActive: true }));
+		const s2 = await out4("pipeline_status", { id: "T-slice" });
+		assert.match(s2, /⚠ после завершения активен: T-slice\/sa · read/, "нотка: активный slice-воркер виден на терминальном этапе (его нет в реестре)");
+		// живой срез (worker, sliced, round 1) — строки печатаются под воркером явными линиями
+		fs.writeFileSync(path.join(sdir, "state.json"), JSON.stringify({ ...ts, stage: "worker" }));
+		const s3 = await out4("pipeline_status", { id: "T-slice" });
+		assert.match(s3, /⌄ T-slice\/sa\/probe-z · bash/, "статус: slice-воркер и его подагент напечатаны в живом срезе");
+	}
 	// регистрация без kind: без pane идём в split (плитка в окне conductor'а), явный tmux — как раньше.
 	// Вне tmux обе ветки различимы по тексту ошибки; в реестр ни одна не попадает (отказ до записи).
 	// TMUX_PANE счищаем явно и возвращаем в finally: прогон из-под tmux иначе реально

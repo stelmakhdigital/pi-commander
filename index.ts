@@ -355,6 +355,28 @@ export default function commander(pi: ExtensionAPI) {
 		...rows.slice(1).map((r) => `      ⌄ ${activityLine(r)}`),
 	];
 
+	/** Строки slice-воркеров: реестр их не знает (spawnSliceWorker поднимает in-memory
+	 *  rpc на время задачи), каталог сессий живёт у задачи: <task>/sessions/<slice>.
+	 *  Читаем каталог, а не rpcAgents: слайс, убитый при abort, оставляет тот же каталог —
+	 *  нотка «кто дышит после завершения» замечает подагента, доламывающего после смерти воркера.
+	 *  Пустой слайс (ни лога, ни снапшотов) строки не даёт. */
+	const sliceRows = (t: TaskState, now: number): ActorRow[] => {
+		const out: ActorRow[] = [];
+		let names: string[];
+		try {
+			names = fs.readdirSync(path.join(t.dir, "sessions"));
+		} catch {
+			return out; // не sliced-задача — каталога сессий нет
+		}
+		for (const s of names) {
+			const d = path.join(t.dir, "sessions", s);
+			const tool = lastToolFromSession(d, now); // не-каталог/пусто — null (ENOTDIR ловится внутри)
+			if (tool) out.push({ who: `${t.id}/${s}`, doing: tool.doing, ageSec: tool.ageSec, stale: false, kind: "actor", transport: "rpc" });
+			out.push(...subagentRows(d, now).map((r) => ({ ...r, who: `${t.id}/${s}/${r.who}` })));
+		}
+		return out;
+	};
+
 	/** Строки для нотки «после завершения активен»: подагенты (возраст есть всегда) и
 	 *  rpc-актёр, если у него есть лог. Собственную строку tmux-актёра не вычисляем
 	 *  вообще: в нотке tmux-актёр не участвует (хвост экрана без отметки времени) —
@@ -377,6 +399,7 @@ export default function commander(pi: ExtensionAPI) {
 			if (rs[0].doing !== "нет данных") out.push(rs[0]);
 			out.push(...rs.slice(1));
 		}
+		out.push(...sliceRows(t, now)); // slice-воркеров в реестре нет — их строки с диска задачи
 		return out;
 	};
 
@@ -536,6 +559,12 @@ export default function commander(pi: ExtensionAPI) {
 					lines.push(...activityBlock(rows));
 					printed.push(...rows);
 				}
+				// slice-воркеры — ветки воркера: печатаем только пока слайсы работают
+				// (sliced round 1), в нотку фильтруются из printed на общих основаниях —
+				// убитый при abort слайс с доламывающим подагентом виден и на терминальном этапе
+				const sl = sliceRows(t, Date.now());
+				if (t.stage === "worker" && t.mode === "sliced" && t.round === 1) for (const r of sl) lines.push(`      ⌄ ${activityLine(r)}`);
+				printed.push(...sl);
 				const actNote = staleDoneNote(t.stage, noteRows(cwd, t, Date.now(), printed));
 				if (actNote) lines.push(actNote);
 				if (t.notes) lines.push(`notes: ${t.notes}`);
