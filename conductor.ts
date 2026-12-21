@@ -1,5 +1,5 @@
 /**
- * Выбор conductor'а: файл-лок `<root>/.pi/pipeline/conductor.lock` с сердцем.
+ * Выбор conductor'а: файл-лок `PIPELINE_DIR(root)/conductor.lock` с сердцем.
  * В проекте тикает ровно один инстанс расширения (очередь, watchdog,
  * эскалации); остальные — наблюдатели. Освобождения нет: смерть владельца
  * видна по мёртвому pid, зависшего выбивает порог сердца.
@@ -7,6 +7,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { PIPELINE_DIR } from "./state.ts";
 
 /** Порог сердца: живее — но не пишущий — conductor выбивается через столько. */
 export const HEARTBEAT_MS = 30_000;
@@ -19,7 +20,10 @@ export interface ConductorGate {
 	owner(): { pid: number; at: string } | null;
 }
 
-export const conductorLockFile = (root: string): string => path.join(root, ".pi", "pipeline", "conductor.lock");
+/** Лок живёт рядом с остальным состоянием: PI_PIPELINE_DIR уносит и его. Иначе при
+ *  вынесенном состоянии лок остался бы в проекте (и его стирало бы обновлением пакета —
+ *  а это краткое окно, когда второй conductor может взять очередь себе). */
+export const conductorLockFile = (root: string): string => path.join(PIPELINE_DIR(root), "conductor.lock");
 
 /** Только прочитать лок, без побочных эффектов; битый/отсутствующий → null. */
 export function conductorOwner(root: string): { pid: number; at: string } | null {

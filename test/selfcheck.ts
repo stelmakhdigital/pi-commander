@@ -1150,6 +1150,7 @@ assert.match(staleDoneNote("done", [fresh, fresh2, { ...fresh, who: "w1/zz" }]) 
 	assert.equal(a1, PIPELINE_DIR(cwdA), "PIPELINE_DIR: один проект — стабильный путь");
 	assert.notEqual(a1, PIPELINE_DIR(cwdB), "PIPELINE_DIR: разные проекты на один env — разные корни");
 	assert.notEqual(path.basename(a1), path.basename(PIPELINE_DIR(cwdB)), "PIPELINE_DIR: подкаталоги проектов не сталкиваются");
+	assert.equal(conductorLockFile(cwdA), path.join(a1, "conductor.lock"), "PIPELINE_DIR: лок conductor'а едет вместе с состоянием");
 	if (saved === undefined) delete process.env.PI_PIPELINE_DIR;
 	else process.env.PI_PIPELINE_DIR = saved;
 }
