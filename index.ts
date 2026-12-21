@@ -36,7 +36,7 @@ import { isAlive as tmuxAlive, capturePane, debouncedAlive, deadStreakHit, creat
 import { orphanRows, type OrphanRow } from "./orphans.ts";
 import { lastToolFromSession, noteEligible, staleDoneNote, subagentRows, turnState, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
-import { agentSession, conductorGate, conductorOwner, tickAsConductor, type ConductorGate } from "./conductor.ts";
+import { conductorOwner, gateTracker, tickAsConductor } from "./conductor.ts";
 import { PROTOCOL } from "./protocol.ts";
 import { applyTemplate, listTemplates } from "./templates.ts";
 
@@ -160,25 +160,10 @@ export default function commander(pi: ExtensionAPI) {
 	let projectRoot = process.cwd();
 	const rootOf = (cwd?: string): string => (projectRoot = cwd || projectRoot);
 
-	/** Право тикать: лок проекта (conductor.ts). Гейт строится лениво по текущему
-	 *  projectRoot — корень фиксируется только первым вызовом инструмента (rootOf), и
-	 *  conductor, запущенный из $HOME, обязан охранять лок того каталога, чью очередь
-	 *  крутит. При смене корня старый лок не освобождается — по спеку освобождения
-	 *  нет, сердце само протухнет. Поднятые процессы (панель, rpc-ребёнок,
-	 *  PI_CMDER_ROLE=agent) на лок не претендуют вовсе — ни очереди, ни watchdog'а. */
-	let gate: ConductorGate | null = null;
-	let gateRoot = "";
-	const gateFor = (root: string): ConductorGate | null => {
-		if (agentSession()) return null;
-		// нет .pi/pipeline — нечего возобновлять: лок и сердце в $HOME были бы вечным мусором.
-		// gateRoot сбрасываем, чтобы гейт построился заново, когда каталог появится.
-		if (!fs.existsSync(PIPELINE_DIR(root))) { gateRoot = ""; return null; }
-		if (gateRoot !== root) {
-			gateRoot = root;
-			gate = conductorGate({ root });
-		}
-		return gate;
-	};
+	/** Право тикать: лок проекта (conductor.ts, gateTracker — там же и тестируется
+	 *  переезд между корнями). projectRoot фиксируется вызовами инструментов (rootOf),
+	 *  conductor из $HOME обязан охранять лок того каталога, чью очередь крутит. */
+	const gateFor = gateTracker();
 
 	/** Эскалация зависших задач — не при загрузке, а в момент взятия проекта:
 	 *  расширение грузится и в панелях, и в rpc-детях, и их стартовый обход хоронил
@@ -193,7 +178,9 @@ export default function commander(pi: ExtensionAPI) {
 		try {
 			for (const t of findActiveTasks(projectRoot)) {
 				// свои запущенные задачи ведёт runTask, эскалируем только чужие зависшие
-				if (launched.has(t.id)) continue;
+				// (ключ — dir: id не уникальны между проектами, переезд инстанса не должен
+				// ослепить на чужой зависшей задаче с тем же id)
+				if (launched.has(t.dir)) continue;
 				escalateTask(t, reason);
 			}
 		} catch {}
@@ -818,9 +805,9 @@ export default function commander(pi: ExtensionAPI) {
 				return text(`Задача ${p.id} не эскалирована (stage=${t.stage}) — продолжить можно только остановленную или эскалированную.`);
 			fs.rmSync(path.join(t.dir, ESCALATE_FILE), { force: true });
 			fs.rmSync(path.join(t.dir, ABORT_FILE), { force: true });
-			// из launched id НЕ убираем: если старый раннер ещё сворачивается (между
+			// из launched dir НЕ убираем: если старый раннер ещё сворачивается (между
 			// abort/эскалацией и retry прошёл меньше POLL_MS, и он ещё не отполнил
-			// маркер), очередь подождёт его сама — launchTask снимет id по завершении,
+			// маркер), очередь подождёт его сама — launchTask снимет dir по завершении,
 			// второго раннера на той же задаче не будет
 			t.stage = "queued";
 			t.stage_started_at = new Date().toISOString();

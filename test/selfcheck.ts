@@ -11,7 +11,7 @@ import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
 import { paneLooksAlive, debouncedAlive, deadStreakHit, piPanelCmd, formatPaneTail, parsePanes, PANE_SNAPSHOT_FMT, SHELL_CMDS } from "../tmux.ts";
 import { subagentRows, lastToolFromSession, staleDoneNote, noteEligible, turnState, type ActorRow } from "../activity.ts";
-import { agentSession, conductorGate, conductorLockFile, conductorOwner, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
+import { agentSession, conductorGate, conductorLockFile, conductorOwner, gateTracker, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 import { orphanRows, PANEL_GRACE_MS, PANEL_SWEEP_MAX_CLOSES, type OrphanRow } from "../orphans.ts";
 import { sweepOrphanRows } from "../index.ts";
 import type { PaneInfo } from "../tmux.ts";
@@ -659,22 +659,29 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		await new Promise((r) => setTimeout(r, 100));
 	}
 	assert.equal(stage, "done", "scheduler: очередь запустила живую задачу, цикл дошёл до pass");
-	assert.ok(!liveLaunched.has("T-s1"), "scheduler: id свёрнувшегося раннера убран из launched");
+	assert.ok(!liveLaunched.has(path.join(scwd, ".pi", "pipeline", "T-s1")), "scheduler: dir свёрнувшегося раннера убран из launched");
 	// launched чистится по исчезновению задачи с диска (каталог снят); терминальный
-	// stage здесь не проверяется — его id снимает сам свернувшийся раннер (finally)
+	// stage здесь не проверяется — его dir снимает сам свернувшийся раннер (finally)
 	fs.rmSync(path.join(scwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
-	const doneLaunched = new Set(["T-s1"]);
+	const doneLaunched = new Set([path.join(scwd, ".pi", "pipeline", "T-s1")]);
 	tickQueue(schedDeps(mkPool(), doneLaunched));
-	assert.ok(!doneLaunched.has("T-s1"), "scheduler: id снятой с диска задачи убран из launched");
+	assert.ok(!doneLaunched.has(path.join(scwd, ".pi", "pipeline", "T-s1")), "scheduler: dir снятой с диска задачи убран из launched");
 	// judge мёртв → эскалация без запуска
 	mkTask("T-s2", { worker: "sw", planner: "sp", judge: "sj" });
 	tickQueue(schedDeps(mkPool(["sj"]), new Set()));
 	assert.ok(escalated.some((e) => e.startsWith("T-s2:очередь:")), "scheduler: мёртвый агент → эскалация");
 	assert.equal(readState(scwd, "T-s2")?.stage, "escalated", "scheduler: снята с очереди эскалацией");
 	// уже запущенная (launched) не переэскалируется и не стартует второй раз
+	// ключ — dir, не id: id = метка времени до секунды, между проектами не уникальны,
+	// переезд инстанса не должен держать чужую зависшую задачу с тем же id «запущенной»
 	mkTask("T-s3", { worker: "sw", planner: "sp", judge: "sj" });
-	tickQueue(schedDeps(mkPool(["sj"]), new Set(["T-s3"])));
+	tickQueue(schedDeps(mkPool(["sj"]), new Set([path.join(scwd, ".pi", "pipeline", "T-s3")])));
 	assert.equal(readState(scwd, "T-s3")?.stage, "queued", "scheduler: launched-задача не тронута");
+	{
+		const otherDir = path.join(os.tmpdir(), "другой-проект", ".pi", "pipeline", "T-s3");
+		tickQueue(schedDeps(mkPool(["sj"]), new Set([otherDir])));
+		assert.equal(readState(scwd, "T-s3")?.stage, "escalated", "scheduler: launched-ключ чужого проекта с тем же id не прикрывает зависшую задачу");
+	}
 	// конфликт-чек: агенты заняты другой активной задачей → остаётся в очереди
 	const busyDir = path.join(scwd, ".pi", "pipeline", "T-busy");
 	fs.mkdirSync(path.join(busyDir, "round-1"), { recursive: true });
@@ -900,6 +907,44 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 			assert.ok(!f.endsWith(".tmp"), `conductor: tmp-сирота снят — в каталоге локи не осталось ${f}`);
 		}
 		fs.rmSync(pOrph, { recursive: true });
+	}
+
+	// сирота ДРУГОГО pid (краш писателя, процесс мёртв) снимается при взятии проекта;
+	// tmp живого писателя (ещё пишет) — не трогать: снятие разорвёт его link-создание
+	{
+		const pTmp = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
+		fs.mkdirSync(path.join(pTmp, ".pi", "pipeline"), { recursive: true });
+		const lockT = conductorLockFile(pTmp);
+		fs.writeFileSync(`${lockT}.4242.tmp`, "{}"); // мёртвый pid
+		fs.writeFileSync(`${lockT}.4343.tmp`, "{}"); // живой pid
+		const gTmp = conductorGate({ root: pTmp, pid: 555, now: () => T, pidAlive: (p) => p === 4343 });
+		assert.deepEqual(gTmp.tryHold(), { held: true, took: true, from: "fresh" }, "conductor: tmp-сироты не мешают взять проект");
+		assert.ok(!fs.existsSync(`${lockT}.4242.tmp`), "conductor: tmp мёртвого pid вычищен при взятии");
+		assert.ok(fs.existsSync(`${lockT}.4343.tmp`), "conductor: tmp живого писателя не тронут");
+		fs.rmSync(pTmp, { recursive: true });
+	}
+
+	// переезд инстанса между проектами (gateTracker): при смене корня гейт строится
+	// заново — лок нового берётся, heartbeat прежнего бросается (освобождения нет по
+	// спеку, сердце протухнет само). Мутация «гейт не перестраивается» ловится тем,
+	// что tryHold писал бы в лок прежнего проекта, а нового файла не было бы
+	{
+		const rootA = fs.mkdtempSync(path.join(os.tmpdir(), "commander-gateA-"));
+		const rootB = fs.mkdtempSync(path.join(os.tmpdir(), "commander-gateB-"));
+		fs.mkdirSync(path.join(rootA, ".pi", "pipeline"), { recursive: true });
+		const tracker = gateTracker();
+		assert.equal(tracker(rootB), null, "gateTracker: нет .pi/pipeline — гейта нет (мусорный лок не создаётся)");
+		assert.equal(fs.existsSync(conductorLockFile(rootB)), false, "gateTracker: отказ — и лока нет");
+		const gA = tracker(rootA);
+		assert.ok(gA?.tryHold().held, "gateTracker: корень A взят");
+		const atA = conductorOwner(rootA)!.at;
+		assert.equal(tracker(rootA), gA, "gateTracker: тот же корень — тот же гейт (не пересоздаём на каждый тик)");
+		fs.mkdirSync(path.join(rootB, ".pi", "pipeline"), { recursive: true });
+		const gB = tracker(rootB);
+		assert.ok(gB && gB !== gA, "gateTracker: смена корня — новый гейт");
+		assert.ok(gB.tryHold().took, "gateTracker: переезд — лок B взят заново");
+		assert.equal(conductorOwner(rootA)?.at, atA, "gateTracker: сердце A после переезда не обновляется (прежнее брошено)");
+		for (const r of [rootA, rootB]) fs.rmSync(r, { recursive: true });
 	}
 
 	// гонка двух воришек: проигравший сверяется после записи и становится наблюдателем.

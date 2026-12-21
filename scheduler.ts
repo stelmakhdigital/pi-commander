@@ -75,11 +75,12 @@ export function busyFrom(tasks: TaskState[], exceptId?: string): Map<string, str
 /** Кто реально держит агентов: активные задачи + запущенные этим процессом.
  *  Queued-задача в держатели не идёт: иначе две queued на одних агентах считают
  *  друг друга занятыми и не стартуют никогда (тихий стоп всей очереди).
- *  launched — id, запущенные этим процессом (их stage ещё может быть queued). */
+ *  launched — каталоги (не id!) задач с живым раннером: id = метка времени до секунды
+ *  и между проектами не уникальны, а dir уникален всегда; их stage ещё может быть queued. */
 export function holderFrom(tasks: TaskState[], launched: Set<string>, exceptId?: string): Map<string, string> {
 	const busy = new Map<string, string>();
 	for (const t of tasks) {
-		if (t.id === exceptId || !isClaiming(t) || (!isActive(t) && !launched.has(t.id))) continue;
+		if (t.id === exceptId || !isClaiming(t) || (!isActive(t) && !launched.has(t.dir))) continue;
 		for (const [r, name] of Object.entries(t.agents ?? {})) if (name) busy.set(name, `${t.id} (${r})`);
 	}
 	return busy;
@@ -110,8 +111,9 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 export interface SchedulerDeps {
 	cwd: string;
 	pool: AgentPool;
-	/** id задач с живым раннером в этом процессе (не запускать дважды; раннер
-	 *  снимает свой id по завершении, снятый с диска каталог убирает tickQueue) */
+	/** каталоги задач с живым раннером в этом процессе (не запускать дважды; раннер
+	 *  снимает свой dir по завершении, снятый с диска каталог убирает tickQueue);
+	 *  ключ — dir, не id: id не уникальны между проектами, а процесс один на все */
 	launched: Set<string>;
 	notify: (t: string) => void;
 	/** эскалация вне runTask (файл + состояние + уведомление) */
@@ -123,16 +125,16 @@ export function tickQueue(d: SchedulerDeps): void {
 	try {
 		// один обход каталога на тик (раньше — по одному на каждую queued-задачу)
 		const all = taskHistory(d.cwd);
-		// уборка id снятых с диска задач: launched = «есть живой раннер», живые id
+		// уборка каталогов снятых с диска задач: launched = «есть живой раннер», живые dir
 		// снимаются сами finally ниже, терминальный stage тут не проверяем —
-		// id может принадлежать ещё сворачивающемуся раннеру (гонка abort→retry).
+		// dir может принадлежать ещё сворачивающемуся раннеру (гонка abort→retry).
 		// Обход по уже прочитанному all, нового скана каталога нет.
 		if (d.launched.size) {
-			const ids = new Set(all.map((t) => t.id));
-			for (const id of d.launched) if (!ids.has(id)) d.launched.delete(id);
+			const dirs = new Set(all.map((t) => t.dir));
+			for (const dir of d.launched) if (!dirs.has(dir)) d.launched.delete(dir);
 		}
 		for (const t of all.filter((x) => x.stage === "queued")) {
-			if (d.launched.has(t.id)) continue;
+			if (d.launched.has(t.dir)) continue;
 			const { agents, problems } = resolveAgents(d.pool, d.cwd, t.agents);
 			if (problems.length) {
 				d.escalate(t, `очередь: ${problems.join("; ")}`);
@@ -158,10 +160,10 @@ export function tickQueue(d: SchedulerDeps): void {
 }
 
 /** Запуск задачи: mark-launched + runTask с общими deps (прямой старт из pipeline_run).
- *  По завершении раннера id снимается — launched означает «живой раннер». */
+ *  По завершении раннера dir снимается — launched означает «живой раннер». */
 export function launchTask(task: TaskState, agents: Agent[], pool: AgentPool, notify: (t: string) => void, launched: Set<string>): void {
-	launched.add(task.id);
+	launched.add(task.dir);
 	runTask(task, makeDeps(task, agents, pool, notify))
 		.catch((err) => notify(`[commander] ${task.id}: ОШИБКА: ${(err as Error)?.message ?? err}`))
-		.finally(() => launched.delete(task.id));
+		.finally(() => launched.delete(task.dir));
 }

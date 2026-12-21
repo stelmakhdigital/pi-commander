@@ -95,6 +95,26 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 	// эксклюзивное создание: EEXIST из link означает «кто-то успел раньше»; прочие ошибки — тоже провал
 	const createOwn = (): boolean => writeLockAtomic(file, { pid, at: new Date(now()).toISOString() }, "create");
 
+	// Осиротевший tmp (краш писателя посреди атомарной записи) — hardlink прежнего
+	// содержимого лока: безвреден, но мусор, который watchdog только пропускает по
+	// суффиксу. Снимаем при взятии проекта: живой писатель держит tmp миллисекунды,
+	// так что чужой tmp мёртвого pid — всегда сирота; свой tmp убирает writeLockAtomic.
+	const sweepOrphanTemps = (): void => {
+		let names: string[];
+		try {
+			names = fs.readdirSync(path.dirname(file));
+		} catch {
+			return;
+		}
+		for (const n of names) {
+			const m = /^conductor\.lock\.(\d+)\.tmp$/.exec(n);
+			if (!m || Number(m[1]) === pid || pidAlive(Number(m[1]))) continue;
+			try {
+				fs.unlinkSync(path.join(path.dirname(file), n));
+			} catch {}
+		}
+	};
+
 	const exists = (): boolean => {
 		try {
 			return fs.existsSync(file);
@@ -133,6 +153,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 			if (raw !== null || exists()) return takeover("dead");
 			if (createOwn()) {
 				held = true;
+				sweepOrphanTemps();
 				return { held: true, took: true, from: "fresh" };
 			}
 			const reread = read(file); // EEXIST: кто-то успел — смотрим на него, как на чужого
@@ -159,6 +180,7 @@ export function conductorGate(o: { root: string; pid?: number; now?: () => numbe
 		if (!createOwn()) return observe();
 		if (read(file)?.pid !== pid) return observe(); // сверка после записи
 		held = true;
+		sweepOrphanTemps();
 		return { held: true, took: true, from };
 	};
 
@@ -191,4 +213,27 @@ export function tickAsConductor(g: ConductorGate, fn: () => void, onTook?: (from
 	}
 	fn();
 	return true;
+}
+
+/** Право тикать по текущему корню (извлекается index'ом на каждый тик таймера).
+ *  Гейт строится лениво при смене root — переезд инстанса между проектами: heartbeat
+ *  прежнего бросается (по спеку освобождения нет, сердце само протухнет), лок нового
+ *  берётся заново. Нет .pi/pipeline — нечего охранять (лок в $HOME был бы вечным
+ *  мусором), gateRoot сбрасывается, чтобы гейт построился, когда каталог появится.
+ *  Поднятые процессы (панель, rpc-ребёнок, PI_CMDER_ROLE=agent) не претендуют вовсе. */
+export function gateTracker(): (root: string) => ConductorGate | null {
+	let gate: ConductorGate | null = null;
+	let gateRoot = "";
+	return (root) => {
+		if (agentSession()) return null;
+		if (!fs.existsSync(PIPELINE_DIR(root))) {
+			gateRoot = "";
+			return null;
+		}
+		if (gateRoot !== root) {
+			gateRoot = root;
+			gate = conductorGate({ root });
+		}
+		return gate;
+	};
 }
