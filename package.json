@@ -1,6 +1,6 @@
 {
 	"name": "commander",
-	"version": "0.10.0",
+	"version": "0.11.0",
 	"description": "pi-пакет: связывает зарегистрированные долгоживущие pi-агенты (tmux-панели и RPC-процессы) в цепочку worker→planner→judge с loop по вердикту судьи, mid-round Q&A, очередью задач и fan-out в git worktrees (slices), шаблонами инициализации проекта (templates/) и живым обзором активности агентов и их подагентов",
 	"keywords": [
 		"pi-package"
