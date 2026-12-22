@@ -829,6 +829,18 @@ export default function commander(pi: ExtensionAPI) {
 				} catch (e) {
 					return text(`Не удалось поднять rpc-процесс: ${(e as Error).message}. Проверь, что \`pi\` в PATH.`);
 				}
+				// spawn-ошибка (нет pi в PATH / нет cwd) приходит асинхронно ('error' на
+				// child): без проверки регистрация завершалась успехом при мёртвом процессе.
+				// Короткий опрос ловит быстрые отказы; живой, хоть и ещё не готовый,
+				// процесс остаётся alive (alive=false ставит только exit/error).
+				for (let k = 0; k < 6; k++) {
+					const spawned = rpcAgents.get(p.name);
+					if (spawned && (!spawned.alive || spawned.lastError)) {
+						dropRpc(p.name);
+						return text(`rpc-процесс не поднялся${spawned.lastError ? `: ${spawned.lastError}` : ""}. Проверь, что \`pi\` в PATH.`);
+					}
+					await new Promise((r) => setTimeout(r, 50));
+				}
 			}
 			const reg = loadRegistry(cwd);
 			reg.agents = reg.agents.filter((a) => a.name !== p.name);

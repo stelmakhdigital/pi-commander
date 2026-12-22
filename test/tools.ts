@@ -359,4 +359,13 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	}
 }
 
+// register kind=rpc: spawn-ошибка асинхронна — без проверки регистрация отвечала
+// «Bootstrap отправлен» при мёртвом процессе. Несуществующий cwd → ENOENT на child.
+{
+	const reg = await out("pipeline_register", { name: "r-dead", role: "worker", kind: "rpc", cwd: path.join(cwd, "нет-такого-каталога") });
+	assert.match(reg, /rpc-процесс не поднялся/, "register rpc: spawn-ошибка видна сразу, не оптимистичный успех");
+	assert.ok(!reg.includes("Bootstrap отправлен"), "register rpc: мёртвый процесс не «зарегистрирован с bootstrap»");
+	assert.ok(!loadRegistry(cwd).agents.some((a) => a.name === "r-dead"), "register rpc: несостоявшаяся регистрация не в реестре");
+}
+
 console.log("tools: OK");

@@ -551,10 +551,14 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		notify(`[commander] ${task.id}: aborted (остановлен пользователем).${n ? ` ${n}` : ""}`);
 	};
 
+	// Кто сейчас «на бриф» — для catch внизу: внешняя ошибка (sendTo на мёртвом rpc,
+	// fs, баг хука) эскалирует с его хвостом экрана, а не безымянно «внутренняя ошибка».
+	let current: Agent | undefined;
 	const sendStage = (agent: Agent, rd: string, briefName: string, content: string) => {
 		const bf = path.join(rd, briefName);
 		fs.mkdirSync(rd, { recursive: true });
 		atomicWrite(bf, content);
+		current = agent;
 		sendTo(agent, `[pipeline ${task.id} R${task.round} → ${agent.role}] Прочитай ${bf} и выполни, включая финальный шаг.`);
 	};
 
@@ -712,8 +716,9 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		}
 	} catch (err) {
 		// любая вылетевшая ошибка (sendTo на мёртвом rpc, fs, баг хука) — честная
-		// эскалация с сохранением артефактов, а не зависший активный stage
-		escalate(`внутренняя ошибка цикла: ${(err as Error)?.message ?? err}`);
+		// эскалация с сохранением артефактов, а не зависший активный stage; актёр —
+		// последний, кому ушёл бриф (sendStage): его хвост экрана и есть картина аварии
+		escalate(`внутренняя ошибка цикла: ${(err as Error)?.message ?? err}`, current);
 		return;
 	} finally {
 		for (const a of sliceAgents) deps.killAgent?.(a);

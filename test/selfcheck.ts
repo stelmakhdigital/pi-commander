@@ -3,7 +3,7 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, agentNameOk, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, agentNameOk, panelSessionDir, readEscalation, requestEscalation, runTask, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
@@ -801,6 +801,32 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 	// (заодно добивает брошенную на stderr-гонке waitForStage — иначе она держала бы event loop)
 	fs.writeFileSync(path.join(edir, "round-1", "done-worker"), "");
 	assert.equal((await waitForStage(etask, path.join(edir, "round-1"), edeps, eactor)).reason, "ok", "waitForStage: done-файл важнее ошибки агента");
+}
+
+// runTask: вылет sendTo (мёртвый rpc / баг хука) — эскалация с хвостом экрана
+// последнего актёра на брифе, а не безымянная «внутренняя ошибка цикла»
+{
+	const cw = fs.mkdtempSync(path.join(os.tmpdir(), "commander-catch-"));
+	const dir = path.join(cw, ".pi", "pipeline", "T-catch");
+	fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "spec.md"), "# S\n## Критерии приёмки\n- x\n");
+	const ct: TaskState = { id: "T-catch", dir, base_head: null, cwd: cw, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w" }, started_at: "", stage_started_at: new Date().toISOString() };
+	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(ct));
+	const cactor: Agent = { name: "w", role: "worker", surface: { kind: "tmux", target: "%1" }, registeredAt: null };
+	const cnotes: string[] = [];
+	const cdeps: LoopDeps = {
+		agents: [cactor],
+		// бриф на диске уже написан, но отправка упала — ровно сценарий catch
+		sendTo: () => { throw new Error("rpc agent dead"); },
+		alive: () => true,
+		notify: (t) => cnotes.push(t),
+		paneTail: () => "pi: connection reset\nuser@host ~ %",
+	};
+	await runTask(ct, cdeps);
+	assert.equal(readState(cw, "T-catch")?.stage, "escalated", "runTask catch: задача не повисла в активном stage");
+	assert.ok(cnotes.some((n) => n.includes("внутренняя ошибка цикла: rpc agent dead")), "runTask catch: причина сохранена");
+	assert.ok(cnotes.some((n) => n.includes("Экран w") && n.includes("connection reset")), "runTask catch: эскалация несёт хвост экрана текущего актёра");
+	fs.rmSync(cw, { recursive: true, force: true });
 }
 
 // conductor: лок проекта с сердцем — право тикать ровно у одного инстанса
