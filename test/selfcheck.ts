@@ -504,38 +504,40 @@ assert.equal(streaks.size, 0, "живая проба вычищает ключ")
 }
 
 // команда запуска панели: флаги детей conductor'а — PI_CMDER_ROLE=agent (на лок не
-// претендуют) + --session-dir/--yolo до промпта, каталог сессий рядом с rpc-
-assert.match(piPanelCmd({ boot: "привет" }), /^PI_CMDER_ROLE=agent pi /, "панель не претендует на лок");
+// претендуют) + --session-dir/--yolo. boot в argv НЕТ: pi 1.11.0 роняет позиционные
+// сообщения в TUI (dogfood: панель вставала idle) — доставка sendBoot'ом после
+// готовности TUI, см. tmux.ts
+assert.match(piPanelCmd({}), /^PI_CMDER_ROLE=agent pi$/, "панель не претендует на лок; без флагов — одна команда");
 assert.equal(rpcEnv({ PATH: "/x" }).PI_CMDER_ROLE, "agent", "rpc-ребёнок — тоже");
 assert.equal(rpcEnv({ PI_CMDER_ROLE: "conductor" }).PI_CMDER_ROLE, "agent", "ребёнок перебивает унаследованное");
 assert.equal(
-	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true, boot: "Бутстрап 'важно'" }),
-	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/sess' --yolo 'Бутстрап важно'",
-	"панель: флаги до промпта, вложенные кавычки вырезаны",
+	piPanelCmd({ sessionDir: "/tmp/sess", yolo: true }),
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/sess' --yolo",
+	"панель: флаги без позиционного промпта",
 );
 // tmux исполняет команду через оболочку: путь каталога с пробелом без кавычек = бита панель
 assert.equal(
-	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions", boot: "b" }),
-	"PI_CMDER_ROLE=agent pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions' 'b'",
+	piPanelCmd({ sessionDir: "/Users/a b/.pi/pipeline/agents/w1/sessions" }),
+	"PI_CMDER_ROLE=agent pi --session-dir '/Users/a b/.pi/pipeline/agents/w1/sessions'",
 	"панель: путь с пробелом в одинарных кавычках (кавычки из самого пути вырезаны)",
 );
 assert.equal(
-	piPanelCmd({ sessionDir: "/tmp/it's", boot: "b" }),
-	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/its' 'b'",
+	piPanelCmd({ sessionDir: "/tmp/it's" }),
+	"PI_CMDER_ROLE=agent pi --session-dir '/tmp/its'",
 	"панель: одинарная кавычка внутри пути вырезана, кавычение не ломается",
 );
-assert.equal(piPanelCmd({ boot: "b" }), "PI_CMDER_ROLE=agent pi 'b'", "панель: без sessionDir и yolo — только флаг да промпт");
+assert.equal(piPanelCmd({}), "PI_CMDER_ROLE=agent pi", "панель: без sessionDir и yolo — только PI_CMDER_ROLE + pi");
 // cwd панели: задача может жить не в каталоге conductor'а — split-window иначе наследует его каталог
-assert.equal(piPanelCmd({ cwd: "/home/me/proj", boot: "b" }), "cd '/home/me/proj' && PI_CMDER_ROLE=agent pi 'b'", "панель: cwd — переход перед запуском pi");
-assert.equal(piPanelCmd({ cwd: "/home/a b/proj", sessionDir: "/tmp/s", boot: "b" }), "cd '/home/a b/proj' && PI_CMDER_ROLE=agent pi --session-dir '/tmp/s' 'b'", "панель: cwd с пробелом в кавычках");
-assert.equal(piPanelCmd({ cwd: "/home/x'y", boot: "b" }), "cd '/home/xy' && PI_CMDER_ROLE=agent pi 'b'", "панель: кавычка в cwd вырезана");
-assert.ok(!piPanelCmd({ boot: "b" }).startsWith("cd "), "панель: без cwd — без перехода (каталог conductor'а как был)");
+assert.equal(piPanelCmd({ cwd: "/home/me/proj" }), "cd '/home/me/proj' && PI_CMDER_ROLE=agent pi", "панель: cwd — переход перед запуском pi");
+assert.equal(piPanelCmd({ cwd: "/home/a b/proj", sessionDir: "/tmp/s" }), "cd '/home/a b/proj' && PI_CMDER_ROLE=agent pi --session-dir '/tmp/s'", "панель: cwd с пробелом в кавычках");
+assert.equal(piPanelCmd({ cwd: "/home/x'y" }), "cd '/home/xy' && PI_CMDER_ROLE=agent pi", "панель: кавычка в cwd вырезана");
+assert.ok(!piPanelCmd({}).startsWith("cd "), "панель: без cwd — без перехода (каталог conductor'а как был)");
 // PI_CMDER_AGENT: панель знает имя своего агента (pipeline_spawn вешает его в parent заявки);
 // флаг только когда вызывающему имя известно — обычные вызовы как раньше, без него
-assert.equal(piPanelCmd({ boot: "b", agent: "w1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='w1' pi 'b'", "панель: PI_CMDER_AGENT рядом с PI_CMDER_ROLE");
-assert.equal(piPanelCmd({ boot: "b", agent: "backend~T-1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='backend~T-1' pi 'b'", "панель: имя подагента (с «~») легально");
-assert.equal(piPanelCmd({ cwd: "/p", sessionDir: "/s", boot: "b", agent: "a b" }), "cd '/p' && PI_CMDER_ROLE=agent PI_CMDER_AGENT='a b' pi --session-dir '/s' 'b'", "панель: имя квотировано как sessionDir");
-assert.ok(!piPanelCmd({ boot: "b" }).includes("PI_CMDER_AGENT"), "панель: без имени вызывающего — флага нет");
+assert.equal(piPanelCmd({ agent: "w1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='w1' pi", "панель: PI_CMDER_AGENT рядом с PI_CMDER_ROLE");
+assert.equal(piPanelCmd({ agent: "backend~T-1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='backend~T-1' pi", "панель: имя подагента (с «~») легально");
+assert.equal(piPanelCmd({ cwd: "/p", sessionDir: "/s", agent: "a b" }), "cd '/p' && PI_CMDER_ROLE=agent PI_CMDER_AGENT='a b' pi --session-dir '/s'", "панель: имя квотировано как sessionDir");
+assert.ok(!piPanelCmd({}).includes("PI_CMDER_AGENT"), "панель: без имени вызывающего — флага нет");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.

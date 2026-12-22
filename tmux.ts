@@ -132,8 +132,8 @@ export function debouncedAlive(snapshot: (target: string) => boolean, streaks = 
 	return (target) => deadStreakHit(streaks, target, snapshot(target));
 }
 
-/** Стартовая команда pi в панели conductor'а: флаги до промпта, вложенные кавычки
- *  вырезаны (одинарные ломают кавычение строки в tmux). Каталог сессий — в одинарных
+/** Стартовая команда pi в панели conductor'а: вложенные кавычки вырезаны
+ *  (одинарные ломают кавычение строки в tmux). Каталог сессий — в одинарных
  *  кавычках: tmux исполняет команду через оболочку, путь с пробелом без кавычек бита.
  *  cwd — рабочий каталог панели: split-window наследует каталог панели conductor'а, а задача
  *  может жить в другом проекте, так что переходим явно (того же квотирования, что и путь сессий).
@@ -142,11 +142,27 @@ export function debouncedAlive(snapshot: (target: string) => boolean, streaks = 
  *  PI_CMDER_AGENT=<имя> — только когда вызывающему имя известно (pipeline_register/
  *  pipeline_spawn): панель знает, кто в ней агент, и pipeline_spawn вешает это имя
  *  в parent заявки. Кавычи те же, что у sessionDir. */
-export function piPanelCmd(o: { cwd?: string; sessionDir?: string; yolo?: boolean; boot: string; agent?: string }): string {
+export function piPanelCmd(o: { cwd?: string; sessionDir?: string; yolo?: boolean; agent?: string }): string {
 	const sq = (s: string) => "'" + s.replace(/'/g, "") + "'";
 	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", sq(o.sessionDir)] : []), ...(o.yolo ? ["--yolo"] : [])];
 	const env = ["PI_CMDER_ROLE=agent", ...(o.agent ? [`PI_CMDER_AGENT=${sq(o.agent)}`] : [])];
-	return (o.cwd ? "cd " + sq(o.cwd) + " && " : "") + env.join(" ") + " " + flags.join(" ") + " " + sq(o.boot);
+	return (o.cwd ? "cd " + sq(o.cwd) + " && " : "") + env.join(" ") + " " + flags.join(" ");
+}
+
+/** Доставка boot-промпта в свежую панель: позиционное сообщение в argv pi 1.11.0
+ *  в TUI роняется (проверено: с/без `--`, с/без --session-dir — панель встаёт
+ *  idle, сессии нет), поэтому boot уходит send-keys'ом после готовности TUI.
+ *  Готовность — статус-бар со счётчиком контекста `(auto)` в последних строках;
+ *  опрос до 20 с, при таймауте шлём всё равно один раз (лучше, чем молча не
+ *  доставить). Возвращает true, если панель была готова к моменту отправки. */
+export async function sendBoot(pane: string, boot: string, timeoutMs = 20_000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (capturePane(pane, 5).includes("(auto)")) { sendLine(pane, boot); return true; }
+		await new Promise((r) => setTimeout(r, 250));
+	}
+	try { sendLine(pane, boot); } catch { return false; }
+	return false;
 }
 
 /** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.

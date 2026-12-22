@@ -32,7 +32,7 @@ import {
 	type TaskState,
 } from "./state.ts";
 import { busyAgents, busyFrom, launchTask, resolveAgents, tickQueue, type AgentPool } from "./scheduler.ts";
-import { isAlive as tmuxAlive, capturePane, debouncedAlive, deadStreakHit, createWindow, createPane, piPanelCmd, sendLine, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
+import { isAlive as tmuxAlive, capturePane, debouncedAlive, deadStreakHit, createWindow, createPane, piPanelCmd, sendLine, sendBoot, paneState, paneLooksAlive, formatPaneTail, listPanes, killPane } from "./tmux.ts";
 import { orphanRows, type OrphanRow } from "./orphans.ts";
 import { lastToolFromSession, noteEligible, staleDoneNote, subagentRows, turnState, type ActorRow } from "./activity.ts";
 import { Watchdog, wdConfig } from "./watchdog.ts";
@@ -331,11 +331,14 @@ export default function commander(pi: ExtensionAPI) {
 					fs.mkdirSync(sessionDir, { recursive: true });
 					let pane: string;
 					try {
-						pane = createPane(source, piPanelCmd({ cwd: t.cwd, sessionDir, yolo: true, boot, agent: name }));
+						pane = createPane(source, piPanelCmd({ cwd: t.cwd, sessionDir, yolo: true, agent: name }));
 					} catch (e) {
 						resp({ error: `не удалось открыть панель: ${(e as Error).message}` }); // панель не снялась — без реестра
 						continue;
 					}
+					// boot — фоновой доставкой: тик синхронный, блокироваться на готовности
+					// TUI (до 20 с) нельзя; работа подагента асинхронна, resp уходит сразу
+					void sendBoot(pane, boot);
 					reg.agents.push({ name, role: "worker", surface: { kind: "tmux", target: pane }, registeredAt: new Date().toISOString(), parent, task: t.id });
 					saveRegistry(cwd, reg);
 					resp({ pane });
@@ -814,9 +817,12 @@ export default function commander(pi: ExtensionAPI) {
 					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
 					const sessionDir = panelSessionDir(cwd, p.name);
 					fs.mkdirSync(sessionDir, { recursive: true });
-					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, boot, agent: p.name });
+					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, agent: p.name });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
+					// boot — send-keys'ом после готовности TUI (argv pi роняет, см. sendBoot),
+					// до записи в реестр: иначе «Bootstrap отправлен» при ещё не доставленном boot
+					await sendBoot(pane, boot);
 				} catch (e) {
 					return text(`Не удалось открыть окно/панель: ${(e as Error).message}`);
 				}
@@ -847,7 +853,7 @@ export default function commander(pi: ExtensionAPI) {
 			const agent: Agent = { name: p.name, role, surface, registeredAt: new Date().toISOString() };
 			reg.agents.push(agent);
 			saveRegistry(cwd, reg);
-			// tmux-auto/split: bootstrap уже ушёл стартовым промптом панели, повторно не шлём
+			// tmux-auto/split: boot доставлен sendBoot до записи в реестр (см. выше)
 			if (kind === "tmux") sendLine(p.pane!, boot);
 			else if (kind === "rpc") rpcAgents.get(p.name)?.prompt(boot);
 			return text(`Зарегистрирован: ${p.name} (${role}, ${surfaceStr(agent)}). Bootstrap отправлен — проверь ответ «готов».`);
