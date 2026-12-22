@@ -88,7 +88,15 @@ export function killPane(pane: string): void {
 
 /** Состояние панели одним вызовом; бросает, если панели нет. */
 export function paneState(pane: string): { dead: boolean; cmd: string } {
-	const [deadField, cmdField = ""] = tmux("list-panes", "-t", pane, "-F", "#{pane_dead} #{pane_current_command}").split("\n")[0].split(" ");
+	// display-message -p, НЕ list-panes -t: последний трактует %N как target-window и при
+	// плитке в одном окне отдаёт ПЕРВУЮ панель окна — живость актёра мерилась бы по
+	// соседу. Формат раскрывается ровно для целевой панели; «can't find pane» — бросок
+	// (вызывающие ловят: isAlive/false, tmuxSnap/мёртвая). У несуществующей панели
+	// display-message печатает пусто с exit 0 — пустой вывод тоже «панели нет»:
+	// иначе {dead:false,cmd:""} притворялся бы живой панелью без оболочки.
+	const line = tmux("display-message", "-p", "-t", pane, "#{pane_dead} #{pane_current_command}");
+	if (!line.trim()) throw new Error(`панель не найдена: ${pane}`);
+	const [deadField, cmdField = ""] = line.split("\n")[0].split(" ");
 	return { dead: deadField === "1", cmd: cmdField };
 }
 

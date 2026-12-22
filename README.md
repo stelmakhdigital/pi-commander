@@ -180,7 +180,7 @@ Watchdog тикает каждые `tickMs` (30 с, env `PI_CMDER_TICK_MS`) и �
 
 `npm test` — полный гейт: `tsc --noEmit` (все модули, включая watchdog/rpc/git) + selfcheck (парсинг, cycle-detect, очереди/scheduler на фейковом транспорте, watchdog-сигнатуры, JSONL-фрейминг rpc, git-проверки) + e2e (`runTask`: Q&A, revise→pass, abort) + e2e-slices (реальный git: worktrees, merge, cleanup) + tools (инструменты index.ts на фейковом pi-хосте: форматы `pipeline_status`, занятость, abort/remove). Всё без tmux, сети и LLM. CI (GitHub Actions, ubuntu) гоняет `npm test`.
 
-Живой прогон свипа панелей-сирот — `node test/sweep-live.mjs`: отдельная команда вне `npm test`, потому что поднимает приватный tmux-сервер (`-S <tmp>/sock`), а гейт и CI должны оставаться без tmux; без tmux в PATH печатает `skip` и выходит 0.
+Живые прогоны вне `npm test` (обоим нужен tmux; без него — `skip` и exit 0; поднимают приватный tmux-сервер `-S <tmp>/sock`, тронути пользователя не трогают): свип панелей-сирот — `node test/sweep-live.mjs`; надзор над подагентами (spawn → смерть панели → эскалация с именем подагента → уборка реестра и слитой ветки) — `node test/spawn-live.mjs`, он же гоняет настоящего `commander()` под фейковым pi-хостом с укороченными порогами watchdog.
 
 ## Ограничения (v1)
 
