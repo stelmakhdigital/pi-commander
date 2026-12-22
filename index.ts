@@ -10,7 +10,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { loadRegistry, saveRegistry } from "./registry.ts";
 import { RpcAgent } from "./rpc.ts";
-import { head, isClean, isRepo } from "./git.ts";
+import { git, head, isClean, isRepo } from "./git.ts";
 import {
 	ABORT_FILE,
 	ESCALATE_FILE,
@@ -51,6 +51,84 @@ export function sweepOrphanRows(rows: OrphanRow[], d: { tail: (pane: string) => 
 		const tail = d.tail(r.pane);
 		d.notify(`[commander] закрыл панель ${r.pane} (${r.name}): pi вышел ${Math.max(1, Math.round(r.ageMs / 60_000))} мин назад · ${tail}`);
 		try { d.kill(r.pane); } catch { /* панели уже нет — пусть чистит pipeline_remove */ }
+	}
+}
+
+/** Реестровое имя и каталог сессий подагента: «~» — агентский слэш: id задачи леголен
+ *  в пути каталога, но реестровое имя отвергает «/» (agentNameOk); со slice-именами
+ *  «T-.../slice» не сталкивается. Экспортировано для теста и tickSpawns. */
+export const spawnName = (taskId: string, role: string): string => `${role}~${taskId}`;
+/** Ветка подагента по конвенции (спека §2): в resp и в текст эскалации; создаёт её сам
+ *  подагент по boot-промпту, conductor только удаляет после задачи (`git branch -d`). */
+export const spawnBranch = (taskId: string, role: string): string => `agent/${taskId}/${role}`;
+
+/** Заявка spawn <task>/spawn/<role>.req.json: пишет worker (pipeline_spawn), читает conductor. */
+export interface SpawnReq { role: string; prompt: string; pane?: string; parent?: string }
+
+/** Разбор заявки: v===1, role — здоровое имя агента (йдёт в реестр, имена файлов и ветку),
+ *  prompt — непустая строка; pane (родительская панель для split) и parent (имя worker'а-
+ *  заявителя из PI_CMDER_AGENT) — опциональные строки. Битая заявка — null: conductor
+ *  отвечает resp-{error}, а не молчит (иначе worker ждёт таймаута из-за опечатки в role). */
+export function parseSpawnReq(raw: unknown): SpawnReq | null {
+	if (!raw || typeof raw !== "object") return null;
+	const r = raw as Record<string, unknown>;
+	if (r.v !== 1) return null;
+	if (typeof r.role !== "string" || !r.role || !agentNameOk(r.role)) return null;
+	if (typeof r.prompt !== "string" || !r.prompt) return null;
+	const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+	const pane = str(r.pane);
+	const parent = str(r.parent);
+	// ключа нет, а не undefined: «поля нет» должно оставаться отсутствующим и в deepEqual-тесте,
+	// и в JSON заявки, который пишет conductor
+	return { role: r.role, prompt: r.prompt, ...(pane ? { pane } : {}), ...(parent ? { parent } : {}) };
+}
+
+/** Записи реестра подагентов задачи (watchdog докидывает их в актёры этапа worker).
+ *  Чистая, экспорт для теста. */
+export const subagentsOf = (agents: Agent[], taskId: string): Agent[] => agents.filter((a) => a.task === taskId);
+
+export interface SpawnPrunePlan { remove: Agent[]; branches: string[] }
+
+/** Кого и что снять после задач (чистая логика исполнения в тике): записи подагентов,
+ *  чья задача в терминальном этапе (done/escalated/aborted не различаются — панель
+ *  мёртвого этапа nobody needs, прецедент worktree-уборки v0.7), и ветки снятых задач
+ *  (из req-файлов). Queued НЕ снимаем: задача может вернуться в цикл по pipeline_retry.
+ *  tasks — уже прочитанные тиком (один обход каталога на тик), reqBranches — карта
+ *  taskId→ветки от вызывающего кода (он же читает spawn/-каталоги). */
+export function pruneSpawn(agents: Agent[], tasks: TaskState[], reqBranches: Map<string, string[]>): SpawnPrunePlan {
+	const terminal = new Set(tasks.filter((t) => t.stage === "done" || t.stage === "escalated" || t.stage === "aborted").map((t) => t.id));
+	const remove = agents.filter((a) => a.task && terminal.has(a.task));
+	const gone = new Set(remove.map((a) => a.task));
+	const branches = [...reqBranches].filter(([id]) => gone.has(id)).flatMap(([, bs]) => bs);
+	return { remove, branches };
+}
+
+/** Ритм и лимит ожидания resp в pipeline_spawn; PI_CMDER_SPAWN_POLL_MS /
+ *  PI_CMDER_SPAWN_TIMEOUT_MS перебивают (пороги через env, как wdConfig) —
+ *  test/tools.ts укорачивает лимит, не дожидаясь 30 с на таймаут-ветке. */
+export const SPAWN_RESP_POLL_MS = 500;
+export const SPAWN_RESP_TIMEOUT_MS = 30_000;
+export function spawnRespLimits(): { pollMs: number; timeoutMs: number } {
+	const pos = (raw: string | undefined, dflt: number): number => {
+		const v = Number((raw ?? "").trim());
+		return Number.isInteger(v) && v > 0 ? v : dflt;
+	};
+	return { pollMs: pos(process.env.PI_CMDER_SPAWN_POLL_MS, SPAWN_RESP_POLL_MS), timeoutMs: pos(process.env.PI_CMDER_SPAWN_TIMEOUT_MS, SPAWN_RESP_TIMEOUT_MS) };
+}
+
+/** Дождаться resp conductor'а: {pane} | {error} → объект; null — таймаут (текст решает
+ *  вызывающий). Ритм — параметр: гоняется под тестом на укороченных лимитах (шов как у
+ *  sweepOrphanRows), в проде — spawnRespLimits(). */
+export async function waitSpawnResp(file: string, pollMs: number, timeoutMs: number): Promise<{ pane?: string; error?: string } | null> {
+	const t0 = Date.now();
+	for (;;) {
+		try {
+			const r = JSON.parse(fs.readFileSync(file, "utf8")) as { pane?: unknown; error?: unknown };
+			if (typeof r.pane === "string") return { pane: r.pane };
+			if (typeof r.error === "string") return { error: r.error };
+		} catch { /* resp ещё нет (или писец не дописал) — ждём */ }
+		if (Date.now() - t0 >= timeoutMs) return null;
+		await new Promise((r) => setTimeout(r, pollMs));
 	}
 }
 
@@ -217,10 +295,100 @@ export default function commander(pi: ExtensionAPI) {
 
 	const launched = new Set<string>();
 
+	/**
+	 * Spawn-заявки подагентов и уборка после задач (шаг B) — в тике очереди под локом:
+	 * resp — файловый транспорт, и два писателя (conductor и worker) в реестре — гонка.
+	 * all — уже прочитанный тиком снимок (новых обходов каталога задач нет).
+	 */
+	const tickSpawns = (cwd: string, all: TaskState[]): void => {
+		try {
+			const reg = loadRegistry(cwd);
+			const proto = ensureProtocol(cwd);
+			// заявки активных задач: <task>/spawn/<role>.req.json без resp
+			for (const t of all.filter(isActive)) {
+				const spawnDir = path.join(t.dir, "spawn");
+				let files: string[];
+				try { files = fs.readdirSync(spawnDir); } catch { continue; } // заявок нет — каталога нет
+				for (const f of files.filter((x) => x.endsWith(".req.json"))) {
+					const respFile = path.join(spawnDir, f.replace(/\.req\.json$/, ".resp.json"));
+					if (fs.existsSync(respFile)) continue; // уже отвечено — идемпотентность
+					const resp = (body: Record<string, string>): void => atomicWrite(respFile, JSON.stringify(body));
+					let req: SpawnReq | null = null;
+					try { req = parseSpawnReq(JSON.parse(fs.readFileSync(path.join(spawnDir, f), "utf8"))); } catch {}
+					if (!req) { resp({ error: "битая заявка: ожидался {v:1, role, prompt, pane?}" }); continue; }
+					const name = spawnName(t.id, req.role);
+					// повторный spawn того же role при живой записи — отказ (пере-спавн только после уборки)
+					if (reg.agents.some((a) => a.name === name)) { resp({ error: `агент ${name} уже в реестре — пере-спавн только после уборки задачи` }); continue; }
+					const source = req.pane || process.env.TMUX_PANE;
+					if (!source) { resp({ error: "нет родительской панели для split (в conductor'а нет $TMUX_PANE, в заявке нет pane)" }); continue; }
+					// parent — заявитель: worker пишет своё имя (PI_CMDER_AGENT панели), fallback — worker задачи
+					const parent = req.parent ?? t.agents?.worker;
+					const branch = spawnBranch(t.id, req.role);
+					// boot-промпт одной строкой (tmux/оболочка), по образцу bootstrap pipeline_register
+					const who = parent ?? "?";
+					const boot = `[pipeline] Ты подагент ${name} задачи ${t.id}, роль ${req.role}, поднял worker ${who}. Прочитай ${proto} (§подагенты) и выполни задание: ${req.prompt.replace(/\s+/g, " ")} Рабочая ветка ${branch} — создай от текущей рабочей ветки задачи. Работай автономно, без вопросов человеку, вопросы и допущения — в отчёт; ФИНАЛЬНЫЙ ШАГ — отчёт worker'у ${who}, merge и push решает он.`;
+					const sessionDir = panelSessionDir(cwd, name);
+					fs.mkdirSync(sessionDir, { recursive: true });
+					let pane: string;
+					try {
+						pane = createPane(source, piPanelCmd({ cwd: t.cwd, sessionDir, yolo: true, boot, agent: name }));
+					} catch (e) {
+						resp({ error: `не удалось открыть панель: ${(e as Error).message}` }); // панель не снялась — без реестра
+						continue;
+					}
+					reg.agents.push({ name, role: "worker", surface: { kind: "tmux", target: pane }, registeredAt: new Date().toISOString(), parent, task: t.id });
+					saveRegistry(cwd, reg);
+					resp({ pane });
+				}
+			}
+			// ветки снятых задач читаются из req-файлов только тех задач, про которых реестр
+			// знает, что у неё были подагенты: после уборки записей нет — обход больше не повторяется
+			const spawnTasks = new Set(reg.agents.flatMap((a) => (a.task ? [a.task] : [])));
+			const reqBranches = new Map<string, string[]>();
+			for (const t of all.filter((x) => spawnTasks.has(x.id))) {
+				const bs = new Set<string>();
+				try {
+					for (const f of fs.readdirSync(path.join(t.dir, "spawn"))) {
+						if (!f.endsWith(".req.json")) continue;
+						try {
+							const r = parseSpawnReq(JSON.parse(fs.readFileSync(path.join(t.dir, "spawn", f), "utf8")));
+							if (r) bs.add(spawnBranch(t.id, r.role));
+						} catch {}
+					}
+				} catch { continue; }
+				if (bs.size) reqBranches.set(t.id, [...bs]);
+			}
+			const plan = pruneSpawn(reg.agents, all, reqBranches);
+			if (!plan.remove.length && !plan.branches.length) return;
+			for (const a of plan.remove) {
+				// только «наша» панель — каталог сессий признак (тот же критерий, что у свипа сирот);
+				// панели уже нет — killPane бросает, запись это не отменяет
+				if (a.surface.kind === "tmux" && fs.existsSync(panelSessionDir(cwd, a.name))) {
+					try { killPane(a.surface.target); } catch {}
+					deadStreaks.delete(a.surface.target); // переиспользованный id панели не должен помнить старый счётчик мёртвых проб
+				}
+			}
+			const names = new Set(plan.remove.map((a) => a.name));
+			reg.agents = reg.agents.filter((a) => !names.has(a.name));
+			saveRegistry(cwd, reg);
+			for (const b of plan.branches) {
+				// «-d», не branchDelete (он «-D» force): неслитая ветка переживает уборку — решение человека
+				try { git(cwd, "branch", "-d", b); } catch {}
+			}
+		} catch (e) {
+			notify(`[commander] spawn: тик заявок сломался — ${(e as Error)?.message ?? e}`);
+		}
+	};
+
 	const queueTimer = setInterval(() => {
 		// один инстанс на проект: тело тика — только под держанием лока (попытка — внутри tickAsConductor)
 		const g = gateFor(projectRoot);
-		if (g) tickAsConductor(g, () => tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask }), escalateStale);
+		if (g) tickAsConductor(g, () => {
+			// один обход каталога задач на тик: очередь и spawn-заявки читают один снимок
+			const all = taskHistory(projectRoot);
+			tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask, tasks: all });
+			tickSpawns(projectRoot, all);
+		}, escalateStale);
 	}, 3000);
 	queueTimer.unref();
 
@@ -235,7 +403,14 @@ export default function commander(pi: ExtensionAPI) {
 				.map(([n]) => ({ name: n, role: "worker" as const, surface: { kind: "rpc" as const }, registeredAt: null }));
 		}
 		if (t.stage === "judge") return [regAgent(cwd, t.agents?.planner), regAgent(cwd, t.agents?.judge)].filter((a): a is Agent => !!a); // planner ∥ judge
-		if (t.stage === "worker") return [regAgent(cwd, t.agents?.worker)].filter((a): a is Agent => !!a);
+		if (t.stage === "worker") {
+			// подагенты задачи — актёры того же этапа (шаг B): смерть панели даёт «актёр <подагент>
+			// мёртв» с хвостом ЕГО экрана, а не тонет в idle-пороге worker'а; чужие parent — мимо
+			const agents = loadRegistry(cwd).agents;
+			const worker = agents.find((a) => a.name === t.agents?.worker);
+			if (!worker) return [];
+			return [worker, ...subagentsOf(agents, t.id).filter((a) => a.parent === worker.name)];
+		}
 		return [regAgent(cwd, t.agents?.planner)].filter((a): a is Agent => !!a); // decompose
 	};
 	/** Каталог сессий актёра: панель conductor'а (--session-dir) — свой, чужая панель — null
@@ -639,7 +814,7 @@ export default function commander(pi: ExtensionAPI) {
 					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
 					const sessionDir = panelSessionDir(cwd, p.name);
 					fs.mkdirSync(sessionDir, { recursive: true });
-					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, boot });
+					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, boot, agent: p.name });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
 					surface = { kind: "tmux", target: pane };
 				} catch (e) {
@@ -789,6 +964,49 @@ export default function commander(pi: ExtensionAPI) {
 		},
 		renderCall(args, theme) {
 			return new Text(theme.fg("toolTitle", theme.bold("pipeline_send ")) + theme.fg("muted", `${args.name}: ${String(args.message).slice(0, 60)}`));
+		},
+	});
+
+	pi.registerTool({
+		name: "pipeline_spawn",
+		label: "pipeline_spawn",
+		description:
+			"Поднять подагента проекта в видимой tmux-панели под панелью вызывающего — вместо голого tmux split-window (см. PROTOCOL.md §подагенты). Проводник обрабатывает заявку в своём тике: открывает панель, регистрирует агента <role>~<T-id>, отвечает id панели; подагент работает на ветке agent/<T-id>/<role> и не спрашивает человека. Ждать ответа до 30 с: «заявку не взял» — значит сессия conductor'а не открыта (очередь без держателя лока стоит осознанно). После завершения задачи панель, запись реестра и слитая ветка убираются.",
+		parameters: Type.Object({
+			task: Type.String({ description: "id активной задачи (T-...)" }),
+			role: Type.String({ description: "имя роли подагента из worker_roles.md (йдёт в имя агента, файлы заявки и ветку)" }),
+			prompt: Type.String({ description: "Задание подагенту: контекст, файлы, ожидаемый результат" }),
+		}),
+		async execute(_id, p, _signal, _u, ctx) {
+			const cwd = rootOf(ctx.cwd);
+			const t = readState(cwd, p.task);
+			if (!t) return text(`Задача ${p.task} не найдена (pipeline_status).`);
+			// неактивной задаче некого спавнить: заявки тик берёт только у активных, а ждать
+			// таймаута из-за опечатки в id — 30 секунд впустую
+			if (!isActive(t)) return text(`Задача ${t.id} не активна (stage=${t.stage}) — подагенты спавнятся только на время работы задачи.`);
+			if (!p.role || !agentNameOk(p.role)) return text(`Роль «${p.role}» не годится: слэши и «.»/«..» запрещены — роль входит в имя агента, имена файлов заявки и имя ветки.`);
+			const spawnDir = path.join(t.dir, "spawn");
+			fs.mkdirSync(spawnDir, { recursive: true });
+			// старый resp дописан до заявки быть не должен: conductor обязан увидеть свежую
+			// заявку без ответа, а не отдать ответ прошлой (уже убранной) панели
+			fs.rmSync(path.join(spawnDir, `${p.role}.resp.json`), { force: true });
+			atomicWrite(path.join(spawnDir, `${p.role}.req.json`), JSON.stringify({
+				v: 1,
+				role: p.role,
+				prompt: p.prompt,
+				at: new Date().toISOString(),
+				// pane — под неё conductor режет split; parent — имя вызывающего из PI_CMDER_AGENT панели
+				...(process.env.TMUX_PANE ? { pane: process.env.TMUX_PANE } : {}),
+				...(process.env.PI_CMDER_AGENT ? { parent: process.env.PI_CMDER_AGENT } : {}),
+			}));
+			const lim = spawnRespLimits();
+			const resp = await waitSpawnResp(path.join(spawnDir, `${p.role}.resp.json`), lim.pollMs, lim.timeoutMs);
+			if (!resp) return text(`Conductor не взял заявку за ${Math.max(1, Math.round(lim.timeoutMs / 1000))} с — открой сессию conductor'а (pipeline_agents: «conductor: …»); очередь без держателя лока стоит осознанно.`);
+			if (resp.error) return text(`pipeline_spawn: ${resp.error}`);
+			return text(`Панель ${resp.pane}, ветка ${spawnBranch(t.id, p.role)}: подагент ${spawnName(t.id, p.role)} зарегистрирован. Смерть панели — conductor эскалирует задачу с его именем; после задачи панель, запись и слитая ветка уберутся.`);
+		},
+		renderCall(args, theme) {
+			return new Text(theme.fg("toolTitle", theme.bold("pipeline_spawn ")) + theme.fg("muted", `${args.task} ${args.role} (${String(args.prompt).slice(0, 60)})`));
 		},
 	});
 

@@ -118,13 +118,17 @@ export interface SchedulerDeps {
 	notify: (t: string) => void;
 	/** эскалация вне runTask (файл + состояние + уведомление) */
 	escalate: (t: TaskState, reason: string) => void;
+	/** Уже прочитанные тиком состояния задач: шаг B (spawn-заявки) получает в тике тот же
+	 *  снимок — переобход каталога задач на тик запрещён спекой. Без поля tickQueue читает сам. */
+	tasks?: TaskState[];
 }
 
 /** Один проход очереди: queued-задача стартует, когда её набор агентов свободен (FIFO). */
 export function tickQueue(d: SchedulerDeps): void {
 	try {
-		// один обход каталога на тик (раньше — по одному на каждую queued-задачу)
-		const all = taskHistory(d.cwd);
+		// один обход каталога на тик (раньше — по одному на каждую queued-задачу);
+		// tasks извне — снимок тика, общий с обработкой spawn-заявок
+		const all = d.tasks ?? taskHistory(d.cwd);
 		// уборка каталогов снятых с диска задач: launched = «есть живой раннер», живые dir
 		// снимаются сами finally ниже, терминальный stage тут не проверяем —
 		// dir может принадлежать ещё сворачивающемуся раннеру (гонка abort→retry).

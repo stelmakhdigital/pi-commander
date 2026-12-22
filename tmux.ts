@@ -130,11 +130,15 @@ export function debouncedAlive(snapshot: (target: string) => boolean, streaks = 
  *  cwd — рабочий каталог панели: split-window наследует каталог панели conductor'а, а задача
  *  может жить в другом проекте, так что переходим явно (того же квотирования, что и путь сессий).
  *  Префикс PI_CMDER_ROLE=agent — панель поднята conductor'ом и на лок проекта не
- *  претендует (спека «Право претендовать»); оболочка исполняет префикс как обычно. */
-export function piPanelCmd(o: { cwd?: string; sessionDir?: string; yolo?: boolean; boot: string }): string {
+ *  претендует (спека «Право претендовать»); оболочка исполняет префикс как обычно.
+ *  PI_CMDER_AGENT=<имя> — только когда вызывающему имя известно (pipeline_register/
+ *  pipeline_spawn): панель знает, кто в ней агент, и pipeline_spawn вешает это имя
+ *  в parent заявки. Кавычи те же, что у sessionDir. */
+export function piPanelCmd(o: { cwd?: string; sessionDir?: string; yolo?: boolean; boot: string; agent?: string }): string {
 	const sq = (s: string) => "'" + s.replace(/'/g, "") + "'";
 	const flags = ["pi", ...(o.sessionDir ? ["--session-dir", sq(o.sessionDir)] : []), ...(o.yolo ? ["--yolo"] : [])];
-	return (o.cwd ? "cd " + sq(o.cwd) + " && " : "") + "PI_CMDER_ROLE=agent " + flags.join(" ") + " " + sq(o.boot);
+	const env = ["PI_CMDER_ROLE=agent", ...(o.agent ? [`PI_CMDER_AGENT=${sq(o.agent)}`] : [])];
+	return (o.cwd ? "cd " + sq(o.cwd) + " && " : "") + env.join(" ") + " " + flags.join(" ") + " " + sq(o.boot);
 }
 
 /** Хвост экрана панели (последние `lines` строк) — для уведомлений об эскалации.

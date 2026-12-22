@@ -3,7 +3,7 @@ import assert from "node:assert";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
+import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, agentNameOk, panelSessionDir, readEscalation, requestEscalation, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
 import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
@@ -13,7 +13,7 @@ import { paneLooksAlive, debouncedAlive, deadStreakHit, piPanelCmd, formatPaneTa
 import { subagentRows, lastToolFromSession, staleDoneNote, noteEligible, turnState, type ActorRow } from "../activity.ts";
 import { agentSession, conductorGate, conductorLockFile, conductorOwner, gateTracker, HEARTBEAT_MS, tickAsConductor } from "../conductor.ts";
 import { orphanRows, PANEL_GRACE_MS, PANEL_SWEEP_MAX_CLOSES, type OrphanRow } from "../orphans.ts";
-import { sweepOrphanRows } from "../index.ts";
+import { sweepOrphanRows, spawnName, spawnBranch, parseSpawnReq, subagentsOf, pruneSpawn } from "../index.ts";
 import type { PaneInfo } from "../tmux.ts";
 
 const i = (file: string, what: string): Issue => ({ id: "I1", sev: "major", what, file });
@@ -66,6 +66,9 @@ const jdA: Agent = { name: "j", role: "judge", surface: { kind: "tmux", target: 
 assert.ok(markersFor({ ...task, mode: "sliced", round: 1 }, plrA)?.artifact?.endsWith("slices.json"), "markers: decompose → slices.json");
 assert.ok(markersFor({ ...task, round: 1 }, plrA)?.artifact?.endsWith("planner-decision.md"), "markers: planner → planner-decision.md");
 assert.ok(markersFor({ ...task, round: 1 }, jdA)?.artifact?.endsWith("judge-verdict.json"), "markers: judge → judge-verdict.json");
+// подагент spawn'а (parent) — без маркеров этапа: его финальный шаг — отчёт worker'у,
+// settled-детект и idle-нюдж («сделай done-файл») ему не адресованы; смерть панели — мимо маркеров
+assert.equal(markersFor({ ...task, round: 1 }, { name: "backend~T-1", role: "worker", surface: { kind: "tmux", target: "%3" }, registeredAt: null, parent: "w1" }), null, "markers: подагент (parent) — null");
 
 // normalizeAgent: миграция старого формата { pane } → surface
 const migrated = normalizeAgent({ name: "atlas", role: "worker", pane: "%12" });
@@ -76,6 +79,14 @@ assert.equal(normalizeAgent({ name: "bad", role: "hacker" }), null);
 // имя агента — сегмент пути каталога сессий: слэши и «.»/«..» выводят за agents/<name>
 for (const bad of ["a/b", "..", ".", "a\\b"]) assert.equal(normalizeAgent({ name: bad, role: "worker", pane: "%1" }), null, `normalizeAgent: имя «${bad}» отвергнуто`);
 assert.ok(normalizeAgent({ name: "w.1-2", role: "worker", pane: "%1" }), "normalizeAgent: обычное имя с точкой/дефисом принято");
+// поля надзора подагентов (шаг B): parent/task — строки проходят, всё остальное (мусорные
+// значения) — поля нет: надзор и уборка ищут записи по точному имени
+const subA = normalizeAgent({ name: "backend~T-1", role: "worker", pane: "%1", parent: "w1", task: "T-1" });
+assert.ok(subA && subA.parent === "w1" && subA.task === "T-1", "normalizeAgent: parent/task сохранены");
+assert.equal(normalizeAgent({ name: "w", role: "worker", pane: "%1", parent: 5 })?.parent, undefined, "normalizeAgent: {parent: 5} — parent undefined");
+assert.equal(normalizeAgent({ name: "w", role: "worker", pane: "%1", task: ["T-1"] })?.task, undefined, "normalizeAgent: {task: [...]} — task undefined");
+const subRpc = normalizeAgent({ name: "w", role: "worker", surface: { kind: "rpc" }, parent: "w1", task: "T-1" });
+assert.ok(subRpc?.parent === "w1" && subRpc.task === "T-1", "normalizeAgent: rpc-surface тоже носит поля");
 
 // parseSlices: 2..max объектов {name, brief}
 const sfile = path.join(tmp, "slices.json");
@@ -116,6 +127,11 @@ assert.equal(findClaimingTasks(cwd).length, 3, "claiming: worker+worker+queued")
 assert.ok(PROTOCOL.includes("## Q&A"), "protocol: секция Q&A");
 assert.ok(PROTOCOL.includes("ask-worker.md"), "protocol: ask-файл");
 assert.ok(PROTOCOL.includes("Критерии приёмки"), "protocol: spec-контракт");
+// §подагенты (шаг B): pipeline_spawn вместо голого split и конвенция ветки (маркеры спеки B6)
+assert.ok(
+	PROTOCOL.includes("## подагенты") && PROTOCOL.includes("pipeline_spawn") && PROTOCOL.includes("agent/<T-id>/<role>"),
+	"protocol: §подагенты (spawn через conductor)",
+);
 
 // шаблоны: список, копирование в чистый проект, guard от повторного применения
 assert.ok(listTemplates().includes("basic"), "templates: basic в списке");
@@ -514,6 +530,12 @@ assert.equal(piPanelCmd({ cwd: "/home/me/proj", boot: "b" }), "cd '/home/me/proj
 assert.equal(piPanelCmd({ cwd: "/home/a b/proj", sessionDir: "/tmp/s", boot: "b" }), "cd '/home/a b/proj' && PI_CMDER_ROLE=agent pi --session-dir '/tmp/s' 'b'", "панель: cwd с пробелом в кавычках");
 assert.equal(piPanelCmd({ cwd: "/home/x'y", boot: "b" }), "cd '/home/xy' && PI_CMDER_ROLE=agent pi 'b'", "панель: кавычка в cwd вырезана");
 assert.ok(!piPanelCmd({ boot: "b" }).startsWith("cd "), "панель: без cwd — без перехода (каталог conductor'а как был)");
+// PI_CMDER_AGENT: панель знает имя своего агента (pipeline_spawn вешает его в parent заявки);
+// флаг только когда вызывающему имя известно — обычные вызовы как раньше, без него
+assert.equal(piPanelCmd({ boot: "b", agent: "w1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='w1' pi 'b'", "панель: PI_CMDER_AGENT рядом с PI_CMDER_ROLE");
+assert.equal(piPanelCmd({ boot: "b", agent: "backend~T-1" }), "PI_CMDER_ROLE=agent PI_CMDER_AGENT='backend~T-1' pi 'b'", "панель: имя подагента (с «~») легально");
+assert.equal(piPanelCmd({ cwd: "/p", sessionDir: "/s", boot: "b", agent: "a b" }), "cd '/p' && PI_CMDER_ROLE=agent PI_CMDER_AGENT='a b' pi --session-dir '/s' 'b'", "панель: имя квотировано как sessionDir");
+assert.ok(!piPanelCmd({ boot: "b" }).includes("PI_CMDER_AGENT"), "панель: без имени вызывающего — флага нет");
 assert.equal(panelSessionDir("/proj", "w1"), path.join("/proj", ".pi", "pipeline", "agents", "w1", "sessions"), "панель: каталог сессий агента");
 
 // снапшоты подагентов (activity.ts): строки для обзора + уборка просроченных.
@@ -1143,6 +1165,42 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		kill: (p) => { if (p === "%3") throw new Error("no such pane"); kills3.push(p); },
 	});
 	assert.deepEqual(kills3, ["%4"], "sweep: ошибка killPane на одной панели не останавливает свип");
+}
+
+// имена и разбор spawn-заявок (шаг B, спека §1–2): чистые функции; файловый транспорт — в tools.ts
+{
+assert.equal(spawnName("T-1", "backend"), "backend~T-1", "spawn: реестровое имя подагента");
+assert.ok(agentNameOk(spawnName("T-1", "backend")), "spawn: имя легально для реестра («~» вместо слэша)");
+assert.equal(spawnBranch("T-1", "backend"), "agent/T-1/backend", "spawn: конвенция ветки");
+assert.deepEqual(parseSpawnReq({ v: 1, role: "backend", prompt: "допиши тесты", pane: "%3" }), { role: "backend", prompt: "допиши тесты", pane: "%3" }, "spawn: здоровая заявка");
+assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x" }), { role: "b", prompt: "x" }, "spawn: без pane и parent — опциональны");
+assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x", parent: "w1" }), { role: "b", prompt: "x", parent: "w1" }, "spawn: parent (заявитель)");
+assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x", pane: 7 }), { role: "b", prompt: "x" }, "spawn: нестроковый pane — поля нет");
+for (const bad of [{ v: 2, role: "b", prompt: "x" }, { role: "b", prompt: "x" }, { v: 1, role: "a/b", prompt: "x" }, { v: 1, role: "..", prompt: "x" }, { v: 1, role: "", prompt: "x" }, { v: 1, role: "b" }, { v: 1, role: "b", prompt: 5 }, { v: 1, role: "b", prompt: "" }, "nope", null])
+	assert.equal(parseSpawnReq(bad), null, `spawn: битая заявка отвергнута (${JSON.stringify(bad)})`);
+}
+
+// subagentsOf/pruneSpawn — чистая логика надзора и уборки (tmux/git-исполнение в тике,
+// вне npm test — как свип сирот)
+{
+const ag = (name: string, task?: string, parent?: string): Agent => ({ name, role: "worker", surface: { kind: "tmux", target: "%1" }, registeredAt: null, task, parent });
+const ts = (id: string, stage: TaskState["stage"]): TaskState => ({ id, dir: `/x/${id}`, base_head: null, cwd: "/x", round: 1, stage, max_rounds: 3, history: [], started_at: "" });
+const subs = [ag("backend~T-1", "T-1", "w1"), ag("tester~T-2", "T-2", "w2"), ag("w1"), ag("stray~T-9", "T-9", "w1")];
+assert.deepEqual(subagentsOf(subs, "T-1").map((x) => x.name), ["backend~T-1"], "subagentsOf: только записи этой задачи");
+assert.deepEqual(subagentsOf(subs, "T-404"), [], "subagentsOf: чужая задача — пусто");
+const branches = new Map<string, string[]>([["T-1", ["agent/T-1/backend"]], ["T-2", ["agent/T-2/tester"]], ["T-9", ["agent/T-9/stray"]]]);
+// done — терминальный: запись снимается, её ветка — тоже; активная задача и запись без task не тронуты
+const p1 = pruneSpawn(subs, [ts("T-1", "done"), ts("T-2", "worker")], branches);
+assert.deepEqual(p1.remove.map((x) => x.name), ["backend~T-1"], "pruneSpawn: снята только запись завершённой задачи");
+assert.deepEqual(p1.branches, ["agent/T-1/backend"], "pruneSpawn: ветки только снятых задач");
+// queued не снимаем: задача может вернуться в цикл по pipeline_retry
+assert.deepEqual(pruneSpawn(subs, [ts("T-1", "queued")], branches).remove, [], "pruneSpawn: queued не трогаем");
+// unknown-задача (T-9 нет в снимке) — запись не трогаем: решений о нечитаемом состоянии не принимаем
+assert.ok(p1.remove.every((x) => x.name !== "stray~T-9") && !p1.branches.includes("agent/T-9/stray"), "pruneSpawn: запись задачи вне снимка не трогаем");
+// escalated/aborted — терминальны так же, как done (спека §4: не различаются)
+const p3 = pruneSpawn(subs, [ts("T-1", "escalated"), ts("T-2", "aborted")], branches);
+assert.deepEqual(p3.remove.map((x) => x.name), ["backend~T-1", "tester~T-2"], "pruneSpawn: escalated/aborted тоже снимаются");
+assert.deepEqual(p3.branches, ["agent/T-1/backend", "agent/T-2/tester"], "pruneSpawn: ветки обеих снятых задач");
 }
 
 // turnState: чем закончился последний ход агента (журнал сессий) — быстрый путь watchdog'а для tmux

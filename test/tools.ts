@@ -195,6 +195,55 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 	}
 }
 
+// pipeline_spawn: заявка-файл, resp-ok/error/таймаут. Реальный цикл полла на укороченных
+// лимитах через env (PI_CMDER_SPAWN_* — пороги как wdConfig). Свой cwd и инстанс: инструмент
+// пишет в каталог задачи и читает env.
+{
+	const toolsS = new Map<string, { execute: (id: string, p: never, signal: never, u: never, ctx: { cwd: string }) => Promise<{ content: [{ text: string }] }> }>();
+	commander({ registerTool: (t: { name: string }) => toolsS.set(t.name, t as never), on: () => {} } as never);
+	const cwdS = fs.mkdtempSync(path.join(os.tmpdir(), "commander-tools-spawn-"));
+	const outS = async (name: string, p: object) => (await toolsS.get(name)!.execute("x", p as never, undefined as never, undefined as never, { cwd: cwdS })).content[0].text;
+	const at = new Date(Date.now() - 60_000).toISOString();
+	const dir = path.join(cwdS, ".pi", "pipeline", "T-sp");
+	fs.mkdirSync(path.join(dir, "round-1"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ id: "T-sp", dir, base_head: null, cwd: cwdS, round: 1, stage: "worker", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at, stage_started_at: at }));
+	const reqFile = path.join(dir, "spawn", "backend.req.json");
+	const respFile = path.join(dir, "spawn", "backend.resp.json");
+	const savedEnv = { poll: process.env.PI_CMDER_SPAWN_POLL_MS, timeout: process.env.PI_CMDER_SPAWN_TIMEOUT_MS, agent: process.env.PI_CMDER_AGENT, pane: process.env.TMUX_PANE };
+	process.env.PI_CMDER_SPAWN_POLL_MS = "10";
+	process.env.PI_CMDER_SPAWN_TIMEOUT_MS = "200";
+	// TMUX_PANE счищаем: тик этого инстанса иначе порезал бы живую панель сплитом (заявка без pane + conductor-лок на cwdS)
+	delete process.env.TMUX_PANE;
+	try {
+		process.env.PI_CMDER_AGENT = "w1";
+		// resp не подкладывается заранее: инструмент сносит старый resp до заявки — кладём, когда заявка появилась
+		const call1 = outS("pipeline_spawn", { task: "T-sp", role: "backend", prompt: "допиши тесты" });
+		assert.ok(fs.existsSync(reqFile), "spawn: файл заявки записан до первого полла");
+		const req = JSON.parse(fs.readFileSync(reqFile, "utf8"));
+		assert.deepEqual([req.v, req.role, req.prompt, req.parent], [1, "backend", "допиши тесты", "w1"], "spawn: содержимое заявки (parent — из PI_CMDER_AGENT панели)");
+		fs.writeFileSync(respFile, JSON.stringify({ pane: "%42" }));
+		assert.match(await call1, /Панель %42, ветка agent\/T-sp\/backend/, "spawn: resp-ok — панель и ветка");
+		// resp с ошибкой доходит вызывающему текстом
+		const call2 = outS("pipeline_spawn", { task: "T-sp", role: "backend", prompt: "ещё раз" });
+		fs.writeFileSync(respFile, JSON.stringify({ error: "агент backend~T-sp уже в реестре" }));
+		assert.match(await call2, /уже в реестре/, "spawn: resp-error доходит вызывающему");
+		// таймаут: заявку никто не берёт (conductor не запущен) — текст про сессию conductor'а
+		assert.match(await outS("pipeline_spawn", { task: "T-sp", role: "backend", prompt: "x" }), /не взял заявку/, "spawn: таймаут — текст про conductor'а");
+		// немедленные отказы — без ожидания лимита
+		assert.match(await outS("pipeline_spawn", { task: "T-nope", role: "b", prompt: "x" }), /не найдена/, "spawn: неизвестная задача");
+		const d2 = path.join(cwdS, ".pi", "pipeline", "T-done2");
+		fs.mkdirSync(d2, { recursive: true });
+		fs.writeFileSync(path.join(d2, "state.json"), JSON.stringify({ id: "T-done2", dir: d2, base_head: null, cwd: cwdS, round: 1, stage: "done", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at }));
+		assert.match(await outS("pipeline_spawn", { task: "T-done2", role: "b", prompt: "x" }), /не активна/, "spawn: неактивная задача — отказ без ожидания");
+		assert.match(await outS("pipeline_spawn", { task: "T-sp", role: "a/b", prompt: "x" }), /не годится/, "spawn: роль со слэшем отвергнута");
+	} finally {
+		for (const [k, v] of Object.entries({ PI_CMDER_SPAWN_POLL_MS: savedEnv.poll, PI_CMDER_SPAWN_TIMEOUT_MS: savedEnv.timeout, PI_CMDER_AGENT: savedEnv.agent, TMUX_PANE: savedEnv.pane })) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+	}
+}
+
 // Пробка шапки pipeline_agents: панель открыта, но pi на ней ещё не поднялся
 // (cmd=zsh) — первая проба не вправе давать «МЁРТВ», иначе модель, прочитавшая это
 // в первую секунду после pipeline_register, дёрнет pipeline_remove dead=true и сотрёт

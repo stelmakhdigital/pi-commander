@@ -28,6 +28,11 @@ export interface Agent {
 	surface: Surface;
 	/** ISO-момент занесения в реестр (свип сирот меряет возраст записи); старые записи — без метки. */
 	registeredAt: string | null;
+	/** Для записей подагентов (pipeline_spawn, шаг B): имя worker'а-заявителя — по нему
+	 *  watchdog относит подагента к актёрам этапа, а уборка снимает запись вместе с задачей. */
+	parent?: string;
+	/** Для записей подагентов: id задачи-владельца (надзор и уборка после завершения). */
+	task?: string;
 }
 /** Имя агента — сегмент пути каталога сессий (панель поднимает piPanelCmd, уборка
  *  снапшотов читает его же): слэш, «.»/«..» выводят за agents/<name>/... Правка одна
@@ -40,9 +45,14 @@ export function normalizeAgent(raw: Record<string, unknown>): Agent | null {
 	const name = typeof raw.name === "string" ? raw.name : null;
 	const role = typeof raw.role === "string" ? raw.role : null;
 	if (!name || !agentNameOk(name) || !ROLES.includes(role as Role)) return null;
-	if (raw.surface && typeof raw.surface === "object") return { name, role: role as Role, surface: raw.surface as Surface, registeredAt: typeof raw.registeredAt === "string" ? raw.registeredAt : null };
-	if (typeof raw.pane === "string") return { name, role: role as Role, surface: { kind: "tmux", target: raw.pane }, registeredAt: typeof raw.registeredAt === "string" ? raw.registeredAt : null };
-	return null;
+	let surface: Surface | null = null;
+	if (raw.surface && typeof raw.surface === "object") surface = raw.surface as Surface;
+	else if (typeof raw.pane === "string") surface = { kind: "tmux", target: raw.pane }; // миграция старого формата
+	if (!surface) return null;
+	// Поля надзора подагентов (шаг B): строка проходит как есть, всё остальное — поля нет
+	// (мусор вроде {parent: 5} не должен притворяться родителем: надзор и уборка ищут по точному имени).
+	const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
+	return { name, role: role as Role, surface, registeredAt: typeof raw.registeredAt === "string" ? raw.registeredAt : null, parent: str(raw.parent), task: str(raw.task) };
 }
 
 export interface Issue {

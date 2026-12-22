@@ -110,6 +110,10 @@ interface Markers {
 /** done/ask-маркеры актёра в текущем раунде. null — маркеры не определяются (пропустить). */
 export function markersFor(t: TaskState, a: Agent): Markers | null {
 	const rd = path.join(t.dir, `round-${t.round}`);
+	// подагент spawn'а (parent — заявитель): его финальный шаг — отчёт worker'у, а не
+	// done-файл этапа; без null здесь живой ожидающий подагент попадал в settled-детект
+	// («завершил turn и не сделал финальный шаг») и эскалировал задачу при живом worker'
+	if (a.parent) return null;
 	if (a.role === "worker") {
 		if (t.mode === "sliced" && t.round === 1) {
 			const slices = parseSlices(path.join(rd, "slices.json"), 6);
