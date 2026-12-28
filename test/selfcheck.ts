@@ -563,6 +563,12 @@ fs.utimesSync(path.join(ad, "artifacts", "parent1", "broken.activity.json"), new
 fs.writeFileSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), '{"v":1,"ts":1e999,"agentActive":true}');
 fs.utimesSync(path.join(ad, "artifacts", "parent1", "infinite.activity.json"), new Date(NOW - 2_000), new Date(NOW - 2_000));
 fs.writeFileSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl"), "{}\n");
+// headless-ребёнок (subagents v4): растущий лог рядом со снапшотом — убирает его только этот уборщик
+const oldLog = path.join(ad, "artifacts", "parent1", "dead-w1.launch.sh.log");
+const freshLog = path.join(ad, "artifacts", "parent1", "live-w2.launch.sh.log");
+for (const f of [oldLog, freshLog]) fs.writeFileSync(f, "x");
+fs.utimesSync(oldLog, new Date(NOW - 30 * 3_600_000), new Date(NOW - 30 * 3_600_000));
+fs.utimesSync(freshLog, new Date(NOW - 2_000), new Date(NOW - 2_000));
 const rows = subagentRows(ad, NOW);
 assert.deepEqual(
 	rows.map((r) => [r.who, r.doing, r.stale]),
@@ -570,6 +576,9 @@ assert.deepEqual(
 );
 assert.ok(rows[0].ageSec === 1 && rows[2].ageSec === 41, "ageSec — целые секунды от переданного now");
 assert.ok(!fs.existsSync(dead), "снапшот старше SNAPSHOT_TTL_MS удалён");
+assert.ok(!fs.existsSync(oldLog), "мёртвый headless-лог старше TTL удалён");
+assert.ok(fs.existsSync(freshLog), "свежий лог (живой ребёнок) жив");
+assert.ok(!rows.some((r) => r.who === "dead-w1.launch.sh"), "лог не стал строкой обзора");
 assert.ok(fs.existsSync(path.join(ad, "artifacts", "parent1", "2026-12-17_session.jsonl")), "уборка не трогает .jsonl");
 assert.deepEqual(subagentRows(path.join(ad, "нет-такого"), NOW), [], "нет каталога — пустой список, не исключение");
 

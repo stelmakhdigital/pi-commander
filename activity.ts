@@ -2,9 +2,13 @@
  * Снапшоты подагентов: расширение subagents пишет на диск
  * `<sessionDir>/artifacts/<parentId>/<slug>-<id>.activity.json`
  * (`{v:1, childId, seq, ts, agentActive, turnActive, providerActive, toolActive, toolName?}`) —
- * здесь единственное место, которое их читает. Модуль намеренно не импортирует
- * state.ts (cycles) и не печатает: наружу отдаёт строки состояния и флаг `stale`,
- * а что делать с устаревшими — решает вывод.
+ * здесь единственное место, которое их читает. pane- и headless-дети пишут их
+ * одинаково (subagents v4), поэтому headless-подагенты видны в обзоре так же.
+ * Модуль намеренно не импортирует state.ts (cycles) и не печатает: наружу отдаёт
+ * строки состояния и флаг `stale`, а что делать с устаревшими — решает вывод.
+ * Заодно это единственный долгоживущий уборщик каталога артефактов: у headless-детей
+ * рядом лежит растущий `*.launch.sh.log` (stdout/stderr ребёнка), который больше
+ * не сносит никто.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -57,10 +61,14 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 		}
 		for (const name of names) {
 			// уборка трогает только наши файлы: соседние .jsonl (история сессий) живы всегда
-			if (!name.endsWith(".activity.json")) continue;
+			const isSnapshot = name.endsWith(".activity.json");
+			// растущий лог headless-ребёнка: не строка обзора, но единственный убираемый
+			const isLog = name.endsWith(".launch.sh.log");
+			if (!isSnapshot && !isLog) continue;
 			const fp = path.join(pdir, name);
 			if (!path.resolve(fp).startsWith(artRoot)) continue; // имя вывело за каталог — не трогаем
 			try {
+				// mtime живого лога двигается каждой записью — под TTL попадает только мёртвый
 				if (fs.statSync(fp).mtimeMs < now - SNAPSHOT_TTL_MS) {
 					fs.unlinkSync(fp);
 					continue;
@@ -68,6 +76,7 @@ export function subagentRows(sessionDir: string, now: number, staleMs = SNAPSHOT
 			} catch {
 				continue;
 			}
+			if (isLog) continue; // свеж — строку обзора из лога не делаем
 			let s: Snap;
 			try {
 				s = JSON.parse(fs.readFileSync(fp, "utf8")) as Snap;
