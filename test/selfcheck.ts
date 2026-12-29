@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildBrief, buildDecomposeBrief, buildSliceBrief, isCycle, parseSlices, parseVerdict, PIPELINE_DIR, readState, findQueuedTasks, findClaimingTasks, normalizeAgent, agentNameOk, panelSessionDir, readEscalation, requestEscalation, runTask, waitForStage, type Agent, type Issue, type LoopDeps, type TaskState } from "../state.ts";
 import { Watchdog, WD, wdConfig, taskSignature, sessionLoopDetect, markersFor } from "../watchdog.ts";
-import { LineBuffer, responseError, rpcEnv } from "../rpc.ts";
+import { LineBuffer, RpcAgent, responseError, rpcEnv } from "../rpc.ts";
 import { isClean, isRepo, statusSig } from "../git.ts";
 import { PROTOCOL } from "../protocol.ts";
 import { applyTemplate, listTemplates, TEMPLATES_DIR } from "../templates.ts";
@@ -176,6 +176,51 @@ for (const t of listTemplates()) {
 	const lb2 = new LineBuffer();
 	assert.deepEqual(lb2.push(raw.subarray(0, cut)), [], "framing: разрез внутри UTF-8 — записи нет");
 	assert.deepEqual(lb2.push(raw.subarray(cut)), [rec], "framing: разрез внутри UTF-8 восстанавливается");
+}
+
+// rpc: bootstrap и следующий pipeline-brief не должны гоняться без очереди.
+// Fake pi записывает реальные JSONL-команды RpcAgent, без сети и LLM.
+{
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "commander-rpc-prompt-"));
+	const capture = path.join(dir, "commands.jsonl");
+	const fakePi = path.join(dir, "pi");
+	const fakeSource = `#!/usr/bin/env node
+const fs = require("node:fs");
+let rest = "";
+process.stdin.on("data", (chunk) => {
+	rest += chunk.toString();
+	let at;
+	while ((at = rest.indexOf("\\n")) >= 0) {
+		const line = rest.slice(0, at);
+		rest = rest.slice(at + 1);
+		fs.appendFileSync(${JSON.stringify(capture)}, line + "\\n");
+	}
+});
+`;
+	fs.writeFileSync(fakePi, fakeSource, { mode: 0o755 });
+	const oldPath = process.env.PATH;
+	let agent: RpcAgent | undefined;
+	try {
+		process.env.PATH = `${dir}:${oldPath ?? ""}`;
+		agent = new RpcAgent({ cwd: dir });
+		agent.prompt("bootstrap");
+		agent.prompt("decompose");
+		for (let n = 0; n < 40; n++) {
+			const lines = fs.existsSync(capture) ? fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean) : [];
+			if (lines.length >= 2) break;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		const commands = fs.existsSync(capture)
+			? fs.readFileSync(capture, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { streamingBehavior?: string })
+			: [];
+		assert.equal(commands.length, 2, "rpc prompt: fake pi получил оба сообщения");
+		assert.equal(commands[0]!.streamingBehavior, "followUp", "rpc prompt: bootstrap очередь followUp");
+		assert.equal(commands[1]!.streamingBehavior, "followUp", "rpc prompt: следующий brief очередь followUp");
+	} finally {
+		agent?.kill();
+		process.env.PATH = oldPath;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 }
 
 // git: .pi/ (состояние conductor'а) не считается работой агента — иначе после

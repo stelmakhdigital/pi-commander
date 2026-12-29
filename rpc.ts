@@ -111,8 +111,10 @@ export class RpcAgent {
 		});
 	}
 
-	/** Отправить сообщение (аналог send-keys для tmux). Можно и многострочное. */
-	prompt(text: string): void {
+	/** Отправить сообщение (аналог send-keys для tmux). Можно и многострочное.
+	 * followUp по умолчанию: следующий pipeline-brief не падает, если предыдущий
+	 * bootstrap ещё streaming — RPC ставит его в очередь вместо ошибки. */
+	prompt(text: string, streamingBehavior: "steer" | "followUp" = "followUp"): void {
 		if (!this.alive) throw new Error("rpc agent dead");
 		// Новый промпт — ошибка прошлого запуска не должна валить текущий этап
 		// (спека: порог — ошибка после начала этапа).
@@ -121,7 +123,7 @@ export class RpcAgent {
 		// watchdog считал бы settled со времени прошлого ответа и нюдж ушёл бы сразу.
 		this.lastSettledAt = null;
 		const id = `cmd-${++this.seq}`;
-		this.proc.stdin?.write(JSON.stringify({ id, type: "prompt", message: text }) + "\n");
+		this.proc.stdin?.write(JSON.stringify({ id, type: "prompt", message: text, streamingBehavior }) + "\n");
 	}
 
 	kill(): void {
