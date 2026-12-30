@@ -17,7 +17,7 @@ import path from "node:path";
  *  `kind`/`transport` несёт сама строка: потребитель нотки фильтрует по ним, а не
  *  по имени — имя актёра может совпасть с именем подагента (`w1/repro`), а реестр
  *  между сборкой строк и фильтром может разгрузиться. */
-export type ActorRow = { who: string; doing: string; ageSec: number; stale: boolean; kind: "subagent" | "actor"; transport?: "tmux" | "rpc" };
+export type ActorRow = { who: string; doing: string; ageSec: number; stale: boolean; kind: "subagent" | "actor"; transport?: "tmux" | "rpc" | "headless" };
 
 /** Снапшот новее — живой; старше — подагент давно ничего не писал, строка устарела (`stale`). */
 export const SNAPSHOT_STALE_MS = 30_000;
@@ -179,7 +179,7 @@ export function lastToolFromSession(sessionDir: string, now: number, maxBytes = 
 /** Участвует ли строка в нотке «после завершения активен»: подагенты — все,
  *  актёры — только rpc с данными в логе (у tmux-хвоста экрана возраста нет). */
 export function noteEligible(r: ActorRow): boolean {
-	return r.kind === "subagent" || (r.transport === "rpc" && r.doing !== "нет данных");
+	return r.kind === "subagent" || ((r.transport === "rpc" || r.transport === "headless") && r.doing !== "нет данных");
 }
 
 /** Терминальные этапы (`state.ts:60`): человек ждёт тишины, а агент может доламывать. */

@@ -236,6 +236,12 @@ assert.ok((await out("pipeline_retry", { id: "T-esc" })).includes("не эска
 		fs.writeFileSync(path.join(d2, "state.json"), JSON.stringify({ id: "T-done2", dir: d2, base_head: null, cwd: cwdS, round: 1, stage: "done", max_rounds: 3, history: [], agents: { worker: "w1" }, started_at: at }));
 		assert.match(await outS("pipeline_spawn", { task: "T-done2", role: "b", prompt: "x" }), /не активна/, "spawn: неактивная задача — отказ без ожидания");
 		assert.match(await outS("pipeline_spawn", { task: "T-sp", role: "a/b", prompt: "x" }), /не годится/, "spawn: роль со слэшем отвергнута");
+		const headlessCall = outS("pipeline_spawn", { task: "T-sp", role: "backend", prompt: "одноразовая задача", transport: "headless" });
+		const headlessReq = JSON.parse(fs.readFileSync(reqFile, "utf8"));
+		assert.equal(headlessReq.transport, "headless", "spawn: transport=headless попадает в заявку");
+		fs.writeFileSync(respFile, JSON.stringify({ pane: "headless-1", transport: "headless", instanceId: "headless-1", sessionFile: "/tmp/headless.jsonl" }));
+		assert.match(await headlessCall, /headless/, "spawn: headless response not presented as a tmux pane");
+		assert.match(await outS("pipeline_register", { name: "h-persistent", role: "worker", kind: "headless" }), /one-shot/, "register: persistent headless is rejected explicitly");
 	} finally {
 		for (const [k, v] of Object.entries({ PI_CMDER_SPAWN_POLL_MS: savedEnv.poll, PI_CMDER_SPAWN_TIMEOUT_MS: savedEnv.timeout, PI_CMDER_AGENT: savedEnv.agent, TMUX_PANE: savedEnv.pane })) {
 			if (v === undefined) delete process.env[k];

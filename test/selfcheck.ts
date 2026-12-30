@@ -719,16 +719,16 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 	// один агент на несколько ролей — отказ (planner ∥ judge смешали бы промпты в одной панели)
 	{
 		const fakePool: import("../scheduler.ts").AgentPool = { ensure: () => {}, alive: () => true, sendTo: () => {}, spawnSliceWorker: async () => { throw new Error("—"); }, killAgent: () => {} };
-		const dup = resolveAgents(fakePool, scwd, { worker: "sw", planner: "sw", judge: "sj" });
+		const dup = await resolveAgents(fakePool, scwd, { worker: "sw", planner: "sw", judge: "sj" });
 		assert.ok(dup.problems.some((p) => /несколько ролей/.test(p)), "resolveAgents: один агент на две роли — отказ");
-		assert.equal(resolveAgents(fakePool, scwd, { worker: "sw", planner: "sp", judge: "sj" }).problems.length, 0, "resolveAgents: разные агенты — ок");
+		assert.equal((await resolveAgents(fakePool, scwd, { worker: "sw", planner: "sp", judge: "sj" })).problems.length, 0, "resolveAgents: разные агенты — ок");
 	}
 	mkTask("T-s1", { worker: "sw", planner: "sp", judge: "sj" });
 	const escalated: string[] = [];
 	const schedDeps = (pool: import("../scheduler.ts").AgentPool, launched: Set<string>) =>
 		({ cwd: scwd, pool, launched, notify: () => {}, escalate: (t: TaskState, r: string) => { escalated.push(`${t.id}:${r}`); (t as any).stage = "escalated"; (t as any).notes = r; fs.writeFileSync(path.join(t.dir, "state.json"), JSON.stringify(t)); } });
 	const liveLaunched = new Set<string>();
-	tickQueue(schedDeps(mkPool(), liveLaunched));
+	await tickQueue(schedDeps(mkPool(), liveLaunched));
 	// ждём завершения фонового runTask (фейки пишут артефакты синхронно — секунды)
 	let stage = "";
 	for (let k = 0; k < 100; k++) {
@@ -742,22 +742,22 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 	// stage здесь не проверяется — его dir снимает сам свернувшийся раннер (finally)
 	fs.rmSync(path.join(scwd, ".pi", "pipeline", "T-s1"), { recursive: true, force: true });
 	const doneLaunched = new Set([path.join(scwd, ".pi", "pipeline", "T-s1")]);
-	tickQueue(schedDeps(mkPool(), doneLaunched));
+	await tickQueue(schedDeps(mkPool(), doneLaunched));
 	assert.ok(!doneLaunched.has(path.join(scwd, ".pi", "pipeline", "T-s1")), "scheduler: dir снятой с диска задачи убран из launched");
 	// judge мёртв → эскалация без запуска
 	mkTask("T-s2", { worker: "sw", planner: "sp", judge: "sj" });
-	tickQueue(schedDeps(mkPool(["sj"]), new Set()));
+	await tickQueue(schedDeps(mkPool(["sj"]), new Set()));
 	assert.ok(escalated.some((e) => e.startsWith("T-s2:очередь:")), "scheduler: мёртвый агент → эскалация");
 	assert.equal(readState(scwd, "T-s2")?.stage, "escalated", "scheduler: снята с очереди эскалацией");
 	// уже запущенная (launched) не переэскалируется и не стартует второй раз
 	// ключ — dir, не id: id = метка времени до секунды, между проектами не уникальны,
 	// переезд инстанса не должен держать чужую зависшую задачу с тем же id «запущенной»
 	mkTask("T-s3", { worker: "sw", planner: "sp", judge: "sj" });
-	tickQueue(schedDeps(mkPool(["sj"]), new Set([path.join(scwd, ".pi", "pipeline", "T-s3")])));
+	await tickQueue(schedDeps(mkPool(["sj"]), new Set([path.join(scwd, ".pi", "pipeline", "T-s3")])));
 	assert.equal(readState(scwd, "T-s3")?.stage, "queued", "scheduler: launched-задача не тронута");
 	{
 		const otherDir = path.join(os.tmpdir(), "другой-проект", ".pi", "pipeline", "T-s3");
-		tickQueue(schedDeps(mkPool(["sj"]), new Set([otherDir])));
+		await tickQueue(schedDeps(mkPool(["sj"]), new Set([otherDir])));
 		assert.equal(readState(scwd, "T-s3")?.stage, "escalated", "scheduler: launched-ключ чужого проекта с тем же id не прикрывает зависшую задачу");
 	}
 	// конфликт-чек: агенты заняты другой активной задачей → остаётся в очереди
@@ -766,7 +766,7 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 	const busyTask: TaskState = { ...JSON.parse(fs.readFileSync(path.join(scwd, ".pi", "pipeline", "T-s2", "state.json"), "utf8")), id: "T-busy", dir: busyDir, stage: "worker", notes: "" };
 	fs.writeFileSync(path.join(busyDir, "state.json"), JSON.stringify(busyTask));
 	mkTask("T-s4", { worker: "sw", planner: "sp", judge: "sj" });
-	tickQueue(schedDeps(mkPool(), new Set()));
+	await tickQueue(schedDeps(mkPool(), new Set()));
 	await new Promise((r) => setTimeout(r, 100));
 	assert.equal(readState(scwd, "T-s4")?.stage, "queued", "scheduler: занятые агенты — ждём освобождения");
 
@@ -790,7 +790,7 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		const lq = new Set<string>();
 		const waitStage = async (id: string, not: string) => {
 			for (let k = 0; k < 100; k++) {
-				tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
+				await tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
 				const s = readState(scwd, id)?.stage ?? "";
 				if (s !== not) return s;
 				await new Promise((r) => setTimeout(r, 50));
@@ -799,7 +799,7 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		};
 		assert.notEqual(await waitStage("T-q1", "queued"), "queued", "scheduler: из двух queued на одних агентах стартует первая (FIFO)");
 		for (let k = 0; k < 100 && readState(scwd, "T-q1")?.stage === "worker"; k++) {
-			tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
+			await tickQueue(schedDeps(mkPool([], /T-q\d/), lq));
 			await new Promise((r) => setTimeout(r, 50));
 		}
 		assert.notEqual(await waitStage("T-q2", "queued"), "queued", "scheduler: вторая queued стартует, когда агенты освободились");
@@ -820,7 +820,7 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		mkTask("T-s5", { worker: "xw", planner: "xp", judge: "xj" });
 		const s5notes: string[] = [];
 		const s5pool: import("../scheduler.ts").AgentPool = { ...mkPool([], /T-s5/), activityNote: () => "⚠ после завершения активен: xw/r1 · bash (1 с назад)" };
-		tickQueue({ cwd: scwd, pool: s5pool, launched: new Set<string>(), notify: (m: string) => { s5notes.push(m); }, escalate: () => {} });
+		await tickQueue({ cwd: scwd, pool: s5pool, launched: new Set<string>(), notify: (m: string) => { s5notes.push(m); }, escalate: () => {} });
 		for (let k = 0; k < 100 && readState(scwd, "T-s5")?.stage !== "done"; k++) await new Promise((r) => setTimeout(r, 100));
 		assert.ok(s5notes.some((m) => m.includes("PASS") && m.includes("⚠ после завершения активен: xw/r1 · bash")),
 			"scheduler: activityNote из pool доходит до PASS-уведомления runTask");
@@ -1100,17 +1100,17 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 	assert.equal(conductorGate({ root: projE, pid: 999, now: () => T, pidAlive: () => true }).heldNow(), false, "heldNow до первого tryHold");
 	const gWatch = conductorGate({ root: projE, pid: 222, now: () => T, pidAlive: () => true });
 	let fnCalls = 0;
-	assert.equal(tickAsConductor(gWatch, () => { fnCalls++; }), false, "conductor: наблюдатель — fn не вызвана");
+	assert.equal(await tickAsConductor(gWatch, () => { fnCalls++; }), false, "conductor: наблюдатель — fn не вызвана");
 	assert.equal(fnCalls, 0);
 	const tookSeen: string[] = [];
 	const gNew = conductorGate({ root: projE, pid: 333, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => true });
-	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true, "conductor: захват — fn вызвана");
+	assert.equal(await tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true, "conductor: захват — fn вызвана");
 	assert.deepEqual(tookSeen, ["stale"], "conductor: onTook получает источник захвата");
-	assert.equal(tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true);
+	assert.equal(await tickAsConductor(gNew, () => { fnCalls++; }, (f) => { tookSeen.push(f); }), true);
 	assert.deepEqual(tookSeen, ["stale"], "conductor: на удержании onTook не повторяется");
 	assert.equal(fnCalls, 2);
 	const gDead = conductorGate({ root: projE, pid: 444, now: () => T + HEARTBEAT_MS + 1, pidAlive: () => false });
-	assert.equal(tickAsConductor(gDead, () => {}, (f) => { tookSeen.push(f); }), true);
+	assert.equal(await tickAsConductor(gDead, () => {}, (f) => { tookSeen.push(f); }), true);
 	assert.deepEqual(tookSeen, ["stale", "dead"], "conductor: onTook(\"dead\") при захвате мёртвого");
 
 	// исключение из onTook глотаем здесь, а не на сайте вызова: тик очереди обязан
@@ -1119,9 +1119,9 @@ assert.ok(!noteEligible(actorRpcQuiet), "rpc-актёр без лога — вн
 		const projT = fs.mkdtempSync(path.join(os.tmpdir(), "commander-cond-"));
 		const gBoom = conductorGate({ root: projT, pid: 321, now: () => T, pidAlive: () => true });
 		let fnBoom = 0;
-		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }, () => { throw new Error("эскалация упала"); }), true, "conductor: onTook бросил — тик всё равно состоялся");
+		assert.equal(await tickAsConductor(gBoom, () => { fnBoom++; }, () => { throw new Error("эскалация упала"); }), true, "conductor: onTook бросил — тик всё равно состоялся");
 		assert.equal(fnBoom, 1, "conductor: fn вызвана, когда onTook бросает");
-		assert.equal(tickAsConductor(gBoom, () => { fnBoom++; }), true, "conductor: следующий тик жив");
+		assert.equal(await tickAsConductor(gBoom, () => { fnBoom++; }), true, "conductor: следующий тик жив");
 		assert.equal(fnBoom, 2);
 		fs.rmSync(projT, { recursive: true });
 	}
@@ -1257,6 +1257,8 @@ assert.equal(spawnBranch("T-1", "backend"), "agent/T-1/backend", "spawn: кон�
 assert.deepEqual(parseSpawnReq({ v: 1, role: "backend", prompt: "допиши тесты", pane: "%3" }), { role: "backend", prompt: "допиши тесты", pane: "%3" }, "spawn: здоровая заявка");
 assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x" }), { role: "b", prompt: "x" }, "spawn: без pane и parent — опциональны");
 assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x", parent: "w1" }), { role: "b", prompt: "x", parent: "w1" }, "spawn: parent (заявитель)");
+assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x", transport: "headless" }), { role: "b", prompt: "x", transport: "headless" }, "spawn: headless transport is preserved");
+assert.equal(parseSpawnReq({ v: 1, role: "b", prompt: "x", transport: "rpc" }), null, "spawn: invalid transport is rejected");
 assert.deepEqual(parseSpawnReq({ v: 1, role: "b", prompt: "x", pane: 7 }), { role: "b", prompt: "x" }, "spawn: нестроковый pane — поля нет");
 for (const bad of [{ v: 2, role: "b", prompt: "x" }, { role: "b", prompt: "x" }, { v: 1, role: "a/b", prompt: "x" }, { v: 1, role: "..", prompt: "x" }, { v: 1, role: "", prompt: "x" }, { v: 1, role: "b" }, { v: 1, role: "b", prompt: 5 }, { v: 1, role: "b", prompt: "" }, "nope", null])
 	assert.equal(parseSpawnReq(bad), null, `spawn: битая заявка отвергнута (${JSON.stringify(bad)})`);

@@ -5,11 +5,12 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { loadRegistry, saveRegistry } from "./registry.ts";
-import { RpcAgent } from "./rpc.ts";
+import { createCommanderSupervisor, type CommanderSupervisor } from "./supervisor.ts";
+import { setSubagentContext, type AgentStatus } from "pi-extensions/extensions/subagents/supervisor.ts";
 import { git, head, isClean, isRepo } from "./git.ts";
 import {
 	ABORT_FILE,
@@ -63,7 +64,7 @@ export const spawnName = (taskId: string, role: string): string => `${role}~${ta
 export const spawnBranch = (taskId: string, role: string): string => `agent/${taskId}/${role}`;
 
 /** Заявка spawn <task>/spawn/<role>.req.json: пишет worker (pipeline_spawn), читает conductor. */
-export interface SpawnReq { role: string; prompt: string; pane?: string; parent?: string }
+export interface SpawnReq { role: string; prompt: string; pane?: string; parent?: string; transport?: "tmux" | "headless" }
 
 /** Разбор заявки: v===1, role — здоровое имя агента (йдёт в реестр, имена файлов и ветку),
  *  prompt — непустая строка; pane (родительская панель для split) и parent (имя worker'а-
@@ -78,9 +79,11 @@ export function parseSpawnReq(raw: unknown): SpawnReq | null {
 	const str = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 	const pane = str(r.pane);
 	const parent = str(r.parent);
+	const transport = r.transport === undefined ? undefined : r.transport;
+	if (transport !== undefined && transport !== "tmux" && transport !== "headless") return null;
 	// ключа нет, а не undefined: «поля нет» должно оставаться отсутствующим и в deepEqual-тесте,
 	// и в JSON заявки, который пишет conductor
-	return { role: r.role, prompt: r.prompt, ...(pane ? { pane } : {}), ...(parent ? { parent } : {}) };
+	return { role: r.role, prompt: r.prompt, ...(pane ? { pane } : {}), ...(parent ? { parent } : {}), ...(transport ? { transport } : {}) };
 }
 
 /** Записи реестра подагентов задачи (watchdog докидывает их в актёры этапа worker).
@@ -119,12 +122,17 @@ export function spawnRespLimits(): { pollMs: number; timeoutMs: number } {
 /** Дождаться resp conductor'а: {pane} | {error} → объект; null — таймаут (текст решает
  *  вызывающий). Ритм — параметр: гоняется под тестом на укороченных лимитах (шов как у
  *  sweepOrphanRows), в проде — spawnRespLimits(). */
-export async function waitSpawnResp(file: string, pollMs: number, timeoutMs: number): Promise<{ pane?: string; error?: string } | null> {
+export async function waitSpawnResp(file: string, pollMs: number, timeoutMs: number): Promise<{ pane?: string; error?: string; transport?: "tmux" | "headless"; instanceId?: string; sessionFile?: string } | null> {
 	const t0 = Date.now();
 	for (;;) {
 		try {
-			const r = JSON.parse(fs.readFileSync(file, "utf8")) as { pane?: unknown; error?: unknown };
-			if (typeof r.pane === "string") return { pane: r.pane };
+			const r = JSON.parse(fs.readFileSync(file, "utf8")) as { pane?: unknown; error?: unknown; transport?: unknown; instanceId?: unknown; sessionFile?: unknown };
+			if (typeof r.pane === "string") return {
+				pane: r.pane,
+				...(r.transport === "tmux" || r.transport === "headless" ? { transport: r.transport } : {}),
+				...(typeof r.instanceId === "string" ? { instanceId: r.instanceId } : {}),
+				...(typeof r.sessionFile === "string" ? { sessionFile: r.sessionFile } : {}),
+			};
 			if (typeof r.error === "string") return { error: r.error };
 		} catch { /* resp ещё нет (или писец не дописал) — ждём */ }
 		if (Date.now() - t0 >= timeoutMs) return null;
@@ -134,39 +142,40 @@ export async function waitSpawnResp(file: string, pollMs: number, timeoutMs: num
 
 export default function commander(pi: ExtensionAPI) {
 	const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: undefined });
-
-	/** RPC-агенты живут в памяти сессии conductor'а (имена → процесс). */
-	const rpcAgents = new Map<string, RpcAgent>();
-
-	/** Убить процесс и забыть агента (перезапись регистрации, удаление из реестра,
-	 *  конец slice-воркера). Без этого процесс-сирота держит занятость невидимо. */
-	const dropRpc = (name: string): void => {
-		rpcAgents.get(name)?.kill();
-		rpcAgents.delete(name);
-	};
-
-	/** Единый sessionDir rpc-агента: и при регистрации, и при респауне, и у
-	 *  watchdog-детекта. Иначе --continue после респауна не находит сессий
-	 *  (молча теряется память), а read-loop детект смотрит в пустой каталог. */
-	const rpcSessionDir = (cwd: string, name: string): string => path.join(PIPELINE_DIR(cwd), "rpc", name, "sessions");
-	const dirHasSessions = (d: string): boolean => {
-		try {
-			return fs.readdirSync(d).length > 0;
-		} catch {
-			return false;
+	let projectRoot = process.cwd();
+	let extensionContext: ExtensionContext | undefined;
+	let supervisorContext: unknown;
+	const supervisors = new Map<string, CommanderSupervisor>();
+	const supervisorFor = (cwd: string): CommanderSupervisor => {
+		if (extensionContext && supervisorContext !== extensionContext) {
+			setSubagentContext(pi, extensionContext);
+			supervisorContext = extensionContext;
 		}
+		let supervisor = supervisors.get(cwd);
+		if (!supervisor) {
+			supervisor = createCommanderSupervisor({ cwd, pi, ctx: extensionContext });
+			supervisors.set(cwd, supervisor);
+		}
+		return supervisor;
 	};
 
-	/** Lazy auto-respawn: мёртвый rpc-агент из реестра поднимается заново с --continue
-	 * (память в его собственном session-dir), если процесс уже был в этой сессии. */
-	const ensureRpc = (a: Agent, cwd: string): void => {
-		if (a.surface.kind !== "rpc") return;
-		if (a.name.includes("/")) return; // временные slice-агенты не респаунятся
-		if (rpcAgents.get(a.name)?.alive) return;
-		const sessionDir = rpcSessionDir(cwd, a.name);
-		fs.mkdirSync(sessionDir, { recursive: true });
-		const hadBefore = rpcAgents.has(a.name);
-		rpcAgents.set(a.name, new RpcAgent({ cwd: a.surface.cwd ?? cwd, model: a.surface.model, sessionDir, resume: hadBefore || dirHasSessions(sessionDir) }));
+	/** Убить RPC-экземпляр через общий супервизор. Имя резолвится через реестр,
+	 *  чтобы сохранить instanceId после перезаписи регистрации. */
+	const dropRpc = async (nameOrAgent: string | Agent, cwd: string): Promise<void> => {
+		const agent = typeof nameOrAgent === "string"
+			? loadRegistry(cwd).agents.find((item) => item.name === nameOrAgent) ?? {
+				name: nameOrAgent,
+				role: "worker" as const,
+				surface: { kind: "rpc" as const },
+				registeredAt: null,
+			}
+			: nameOrAgent;
+		await supervisorFor(cwd).killAgent(agent);
+	};
+
+	const ensureRpc = async (a: Agent, cwd: string): Promise<void> => {
+		if (a.surface.kind !== "rpc" || a.name.includes("/")) return;
+		await supervisorFor(cwd).ensure(a, cwd);
 	};
 
 	// Пробка для наблюдения: на старте панели первые ~секунду в ней оболочка-враппер —
@@ -177,16 +186,22 @@ export default function commander(pi: ExtensionAPI) {
 	// tmux-сервера id обнуляются и старый streak≥2 выдал бы «МЁРТВ» живой панели сразу.
 	const deadStreaks = new Map<string, number>();
 	const tmuxAliveProbed = debouncedAlive(tmuxAlive, deadStreaks);
-	const alive = (a: Agent) => (a.surface.kind === "tmux" ? tmuxAliveProbed(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
-	const sendTo = (a: Agent, line: string, cwd: string) => {
+	const alive = (a: Agent) => {
+		if (a.surface.kind === "tmux" && supervisorFor(projectRoot).isActive(a)) return supervisorFor(projectRoot).alive(a);
+		return a.surface.kind === "tmux" ? tmuxAliveProbed(a.surface.target) : supervisorFor(projectRoot).alive(a);
+	};
+	const sendTo = async (a: Agent, line: string, cwd: string): Promise<void> => {
 		if (a.surface.kind === "tmux") {
+			if (supervisorFor(cwd).isActive(a)) {
+				await supervisorFor(cwd).sendTo(a, line);
+				return;
+			}
 			sendLine(a.surface.target, line);
 			return;
 		}
-		ensureRpc(a, cwd);
-		const rpc = rpcAgents.get(a.name);
-		if (!rpc?.alive) throw new Error(`rpc-агент ${a.name} не поднялся (lastError: ${rpc?.lastError ?? "?"})`);
-		rpc.prompt(line);
+		await ensureRpc(a, cwd);
+		if (!alive(a)) throw new Error(`rpc-агент ${a.name} не поднялся (lastError: ${supervisorFor(cwd).agentError(a) ?? "?"})`);
+		await supervisorFor(cwd).sendTo(a, line);
 	};
 
 	const ensureProtocol = (cwd: string): string => {
@@ -223,19 +238,18 @@ export default function commander(pi: ExtensionAPI) {
 	/** Сырой снимок живости (без пробки debouncedAlive): одиночное «мёртв» — уже ответ.
 	 *  Для одномоментных пользовательских выборок (dead=true в pipeline_remove);
 	 *  наблюдению (runTask/очередь/watchdog) пробка нужна — оболочка-враппер на старте панели. */
-	const aliveRaw = (a: Agent): boolean => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : rpcAgents.get(a.name)?.alive ?? false);
+	const aliveRaw = (a: Agent): boolean => (a.surface.kind === "tmux" ? tmuxAlive(a.surface.target) : supervisorFor(projectRoot).alive(a));
 
 	/** rpc-агент из реестра, не поднятый этим процессом conductor'а: он не мёртв, а спит —
 	 *  поднимется по требованию (pool.ensure). `dead=true` не вправе стирать его запись:
 	 *  реестр — единственный источник его жизни после рестарта conductor'а. */
-	const dormantRpc = (a: Agent): boolean => a.surface.kind === "rpc" && !rpcAgents.has(a.name);
+	const dormantRpc = (a: Agent): boolean => a.surface.kind === "rpc" && !supervisorFor(projectRoot).isActive(a);
 
 	/**
 	 * Единый корень проекта. Задачи создают инструменты (от ctx.cwd), а таймеры
 	 * очереди/watchdog его не получают: раздвоение = тихий стоп (задачи в одном
 	 * .pi/pipeline, наблюдение в другом). Первый вызов инструмента фиксирует корень.
 	 */
-	let projectRoot = process.cwd();
 	const rootOf = (cwd?: string): string => (projectRoot = cwd || projectRoot);
 
 	/** Право тикать: лок проекта (conductor.ts, gateTracker — там же и тестируется
@@ -269,21 +283,16 @@ export default function commander(pi: ExtensionAPI) {
 		ensure: ensureRpc,
 		alive,
 		sendTo,
-		spawnSliceWorker: async (task, sl, wt, model) => {
-			const name = `${task.id}/${sl.name}`;
-			const sessionDir = path.join(task.dir, "sessions", sl.name);
-			fs.mkdirSync(sessionDir, { recursive: true });
-			rpcAgents.set(name, new RpcAgent({ cwd: wt, model, sessionDir }));
-			return { name, role: "worker" as const, surface: { kind: "rpc" as const, model }, registeredAt: null };
-		},
+		spawnSliceWorker: (task, sl, wt, model, transport) => supervisorFor(projectRoot).spawnSliceWorker(task, sl, wt, model, transport),
+		waitForBootstrap: (a) => supervisorFor(projectRoot).waitForBootstrap(a),
 		// только slice-агенты (имя «T-.../slice»); зарегистрированные не убиваем
-		killAgent: (a) => {
-			if (a.name.includes("/")) dropRpc(a.name);
+		killAgent: async (a) => {
+			if (a.name.includes("/")) await dropRpc(a, projectRoot);
 		},
 		// отказ транспорта rpc-агента (response.success=false / spawn) — валит этап; stderr —
 		// диагностика (lastStderr), не триггер; tmux-агент ошибки не даёт, его смерть
 		// ловит живость (debouncedAlive)
-		agentError: (a) => (a.surface.kind === "rpc" ? (rpcAgents.get(a.name)?.lastError ?? null) : null),
+		agentError: (a) => (a.surface.kind === "rpc" ? supervisorFor(projectRoot).agentError(a) : null),
 		// хвост экрана — эскалациям runTask (формат как у watchdog); у rpc-агента экрана нет
 		paneTail: (a) => (a.surface.kind === "tmux" ? capturePane(a.surface.target) : null),
 		// нотка в уведомления о завершении (PASS/ESCALATION/aborted): подагенты по снапшотам
@@ -300,7 +309,7 @@ export default function commander(pi: ExtensionAPI) {
 	 * resp — файловый транспорт, и два писателя (conductor и worker) в реестре — гонка.
 	 * all — уже прочитанный тиком снимок (новых обходов каталога задач нет).
 	 */
-	const tickSpawns = (cwd: string, all: TaskState[]): void => {
+	const tickSpawns = async (cwd: string, all: TaskState[]): Promise<void> => {
 		try {
 			const reg = loadRegistry(cwd);
 			const proto = ensureProtocol(cwd);
@@ -319,6 +328,31 @@ export default function commander(pi: ExtensionAPI) {
 					const name = spawnName(t.id, req.role);
 					// повторный spawn того же role при живой записи — отказ (пере-спавн только после уборки)
 					if (reg.agents.some((a) => a.name === name)) { resp({ error: `агент ${name} уже в реестре — пере-спавн только после уборки задачи` }); continue; }
+					if (req.transport === "headless") {
+						const parent = req.parent ?? t.agents?.worker;
+						try {
+							const agent = await supervisorFor(cwd).spawnAgent({
+								name,
+								task: req.prompt,
+								transport: "headless",
+								cwd: t.cwd,
+								taskId: t.id,
+								parentId: parent,
+								role: "worker",
+							});
+							reg.agents.push(agent);
+							saveRegistry(cwd, reg);
+							resp({
+								pane: agent.surface.instanceId ?? name,
+								transport: "headless",
+								instanceId: agent.surface.instanceId ?? name,
+								sessionFile: agent.surface.sessionFile ?? "",
+							});
+						} catch (e) {
+							resp({ error: `не удалось запустить headless-подагента: ${(e as Error).message}` });
+						}
+						continue;
+					}
 					const source = req.pane || process.env.TMUX_PANE;
 					if (!source) { resp({ error: "нет родительской панели для split (в conductor'а нет $TMUX_PANE, в заявке нет pane)" }); continue; }
 					// parent — заявитель: worker пишет своё имя (PI_CMDER_AGENT панели), fallback — worker задачи
@@ -327,21 +361,24 @@ export default function commander(pi: ExtensionAPI) {
 					// boot-промпт одной строкой (tmux/оболочка), по образцу bootstrap pipeline_register
 					const who = parent ?? "?";
 					const boot = `[pipeline] Ты подагент ${name} задачи ${t.id}, роль ${req.role}, поднял worker ${who}. Прочитай ${proto} (§подагенты) и выполни задание: ${req.prompt.replace(/\s+/g, " ")} Рабочая ветка ${branch} — создай от текущей рабочей ветки задачи. Работай автономно, без вопросов человеку, вопросы и допущения — в отчёт; ФИНАЛЬНЫЙ ШАГ — отчёт worker'у ${who}, merge и push решает он.`;
-					const sessionDir = panelSessionDir(cwd, name);
-					fs.mkdirSync(sessionDir, { recursive: true });
-					let pane: string;
 					try {
-						pane = createPane(source, piPanelCmd({ cwd: t.cwd, sessionDir, yolo: true, agent: name }));
+						const agent = await supervisorFor(cwd).spawnAgent({
+							name,
+							task: boot,
+							transport: "tmux",
+							cwd: t.cwd,
+							taskId: t.id,
+							parentId: parent,
+							role: "worker",
+							pane: source,
+						});
+						reg.agents.push(agent);
+						saveRegistry(cwd, reg);
+						resp({ pane: agent.surface.kind === "tmux" ? agent.surface.target : name });
 					} catch (e) {
-						resp({ error: `не удалось открыть панель: ${(e as Error).message}` }); // панель не снялась — без реестра
-						continue;
+						resp({ error: `не удалось открыть панель: ${(e as Error).message}` });
 					}
-					// boot — фоновой доставкой: тик синхронный, блокироваться на готовности
-					// TUI (до 20 с) нельзя; работа подагента асинхронна, resp уходит сразу
-					void sendBoot(pane, boot);
-					reg.agents.push({ name, role: "worker", surface: { kind: "tmux", target: pane }, registeredAt: new Date().toISOString(), parent, task: t.id });
-					saveRegistry(cwd, reg);
-					resp({ pane });
+					continue;
 				}
 			}
 			// ветки снятых задач читаются из req-файлов только тех задач, про которых реестр
@@ -366,10 +403,15 @@ export default function commander(pi: ExtensionAPI) {
 			for (const a of plan.remove) {
 				// только «наша» панель — каталог сессий признак (тот же критерий, что у свипа сирот);
 				// панели уже нет — killPane бросает, запись это не отменяет
-				if (a.surface.kind === "tmux" && fs.existsSync(panelSessionDir(cwd, a.name))) {
-					try { killPane(a.surface.target); } catch {}
-					deadStreaks.delete(a.surface.target); // переиспользованный id панели не должен помнить старый счётчик мёртвых проб
+				if (a.surface.kind === "tmux") {
+					if (supervisorFor(cwd).isActive(a)) {
+						await supervisorFor(cwd).killAgent(a);
+					} else if (fs.existsSync(panelSessionDir(cwd, a.name))) {
+						try { killPane(a.surface.target); } catch {}
+						deadStreaks.delete(a.surface.target); // переиспользованный id панели не должен помнить старый счётчик мёртвых проб
+					}
 				}
+				if (a.surface.kind === "headless") await supervisorFor(cwd).killAgent(a);
 			}
 			const names = new Set(plan.remove.map((a) => a.name));
 			reg.agents = reg.agents.filter((a) => !names.has(a.name));
@@ -386,12 +428,12 @@ export default function commander(pi: ExtensionAPI) {
 	const queueTimer = setInterval(() => {
 		// один инстанс на проект: тело тика — только под держанием лока (попытка — внутри tickAsConductor)
 		const g = gateFor(projectRoot);
-		if (g) tickAsConductor(g, () => {
+		if (g) void tickAsConductor(g, async () => {
 			// один обход каталога задач на тик: очередь и spawn-заявки читают один снимок
 			const all = taskHistory(projectRoot);
-			tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask, tasks: all });
-			tickSpawns(projectRoot, all);
-		}, escalateStale);
+			await tickQueue({ cwd: projectRoot, pool, launched, notify, escalate: escalateTask, tasks: all });
+			await tickSpawns(projectRoot, all);
+		}, escalateStale).catch((e) => notify(`[commander] очередь: тик сломался: ${(e as Error)?.message ?? e}`));
 	}, 3000);
 	queueTimer.unref();
 
@@ -400,10 +442,7 @@ export default function commander(pi: ExtensionAPI) {
 		name ? loadRegistry(cwd).agents.find((x) => x.name === name) : undefined;
 	const wdActors = (cwd: string, t: TaskState): Agent[] => {
 		if (t.stage === "worker" && t.mode === "sliced" && t.round === 1) {
-			const prefix = `${t.id}/`;
-			return [...rpcAgents.entries()]
-				.filter(([n, r]) => n.startsWith(prefix) && r.alive)
-				.map(([n]) => ({ name: n, role: "worker" as const, surface: { kind: "rpc" as const }, registeredAt: null }));
+			return supervisorFor(cwd).agentsForTask(t.id).filter((agent) => supervisorFor(cwd).alive(agent));
 		}
 		if (t.stage === "judge") return [regAgent(cwd, t.agents?.planner), regAgent(cwd, t.agents?.judge)].filter((a): a is Agent => !!a); // planner ∥ judge
 		if (t.stage === "worker") {
@@ -422,11 +461,10 @@ export default function commander(pi: ExtensionAPI) {
 	const wdSessionDir = (cwd: string, t: TaskState, a: Agent): string | null => {
 		if (a.surface.kind === "tmux") {
 			// панель, поднятая conductor'ом (--session-dir), — каталог есть; чужая панель (kind=tmux) — null
-			const d = panelSessionDir(cwd, a.name);
+			const d = a.surface.sessionDir ?? panelSessionDir(cwd, a.name);
 			return fs.existsSync(d) ? d : null;
 		}
-		if (a.name.includes("/")) return path.join(t.dir, "sessions", a.name.split("/").pop()!); // slice-агент
-		return rpcSessionDir(cwd, a.name);
+		return supervisorFor(cwd).sessionDir(a);
 	};
 	/** Завершённый ход актёра по журналу его сессий: tmux-панели больше негде узнать,
 	 *  что агент замолчал (обрезанный лимитом вывод, ошибка провайдера). null — хода нет,
@@ -449,11 +487,7 @@ export default function commander(pi: ExtensionAPI) {
 			alive,
 			notify,
 			sendTo: (a, l) => sendTo(a, l, cwd),
-			settledAgo: (a) => {
-				if (a.surface.kind !== "rpc") return null;
-				const s = rpcAgents.get(a.name)?.lastSettledAt;
-				return s ? Date.now() - Date.parse(s) : null;
-			},
+			settledAgo: (a) => (a.surface.kind === "rpc" ? supervisorFor(cwd).settledAgo(a) : null),
 			turnAgo: (t, a) => turnAgoOf(cwd, t, a),
 			sessionDir: (t, a) => wdSessionDir(cwd, t, a),
 			actors: (t) => wdActors(cwd, t),
@@ -497,7 +531,7 @@ export default function commander(pi: ExtensionAPI) {
 	 *  «экран не снялся»/«нет данных», подагентов просто не будет.
 	 *  Пригодился Task 5: LoopDeps.activityNote собирает нотку уведомлений через noteRows. */
 	const agentRows = (cwd: string, a: Agent, now: number, withTail = true, pane?: { dead: boolean; cmd: string } | null): ActorRow[] => {
-		const sessionDir = a.surface.kind === "tmux" ? panelSessionDir(cwd, a.name) : rpcSessionDir(cwd, a.name);
+		const sessionDir = a.surface.kind === "tmux" ? a.surface.sessionDir ?? panelSessionDir(cwd, a.name) : supervisorFor(cwd).sessionDir(a);
 		let doing: string;
 		let ageSec = 0;
 		if (a.surface.kind === "tmux") {
@@ -532,6 +566,15 @@ export default function commander(pi: ExtensionAPI) {
 		`  ${activityLine(rows[0])}`,
 		...rows.slice(1).map((r) => `      ⌄ ${activityLine(r)}`),
 	];
+
+	const supervisorRows = (statuses: AgentStatus[]): ActorRow[] => statuses.map((status) => ({
+		who: status.name,
+		doing: status.currentTool ?? status.state,
+		ageSec: status.lastEventAt ? Math.max(0, Math.round((Date.now() - Date.parse(status.lastEventAt)) / 1000)) : 0,
+		stale: false,
+		kind: "actor" as const,
+		transport: status.transport,
+	}));
 
 	/** Строки slice-воркеров: реестр их не знает (spawnSliceWorker поднимает in-memory
 	 *  rpc на время задачи), каталог сессий живёт у задачи: <task>/sessions/<slice>.
@@ -570,7 +613,7 @@ export default function commander(pi: ExtensionAPI) {
 			if (!a) continue;
 			if (a.surface.kind === "tmux") {
 				// только его подагенты — их каталог читается с диска, без tmux
-				out.push(...subagentRows(panelSessionDir(cwd, a.name), now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })));
+				out.push(...subagentRows(a.surface.sessionDir ?? panelSessionDir(cwd, a.name), now).map((r) => ({ ...r, who: `${a.name}/${r.who}` })));
 				continue;
 			}
 			const rs = agentRows(cwd, a, now, false); // rpc: лог сессий + снапшоты, без tmux
@@ -584,11 +627,14 @@ export default function commander(pi: ExtensionAPI) {
 	/** По докам pi (extensions.md) ресурсы сессии обязаны закрываться в
 	 *  session_shutdown: после /new, /resume, /reload создаётся новый инстанс,
 	 *  а старые таймеры и rpc-дети дали бы два conductor'а на одну задачу. */
+	pi.on("session_start", (_event, ctx) => {
+		extensionContext = ctx;
+	});
 	pi.on("session_shutdown", () => {
 		clearInterval(queueTimer);
 		clearInterval(wdTimer);
-		for (const r of rpcAgents.values()) r.kill();
-		rpcAgents.clear();
+		void Promise.all([...supervisors.values()].map((supervisor) => supervisor.close())).catch(() => {});
+		supervisors.clear();
 	});
 
 	pi.registerTool({
@@ -610,7 +656,7 @@ export default function commander(pi: ExtensionAPI) {
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
-			const { agents, problems } = resolveAgents(pool, cwd, p.agents);
+			const { agents, problems } = await resolveAgents(pool, cwd, p.agents);
 			if (problems.length) return text("Pipeline не запущен:\n- " + problems.join("\n- "));
 
 			let specText: string;
@@ -626,8 +672,8 @@ export default function commander(pi: ExtensionAPI) {
 				if (!Number.isInteger(p.slices) || p.slices < 2 || p.slices > 6) return text("slices: нужно целое 2..6.");
 				if (!isRepo(cwd) || !isClean(cwd)) return text("slices: нужен git-репо с чистым деревом (закоммить/убери незакоммиченное).");
 				const w = agents.find((a) => a.role === "worker");
-				if (!w || w.surface.kind !== "rpc")
-					return text(`slices: worker должен быть rpc (у «${w?.name ?? "?"}» — ${w?.surface.kind ?? "?"}); slice-воркеры conductor поднимает сам в git worktrees.`);
+				if (!w || (w.surface.kind !== "rpc" && w.surface.kind !== "tmux"))
+					return text(`slices: worker должен быть rpc или tmux (у «${w?.name ?? "?"}» — ${w?.surface.kind ?? "?"}); slice-воркеры conductor поднимает сам в git worktrees.`);
 				mode = "sliced";
 				sliceCount = p.slices;
 			}
@@ -719,6 +765,7 @@ export default function commander(pi: ExtensionAPI) {
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
+			const supervised = await supervisorFor(cwd).listAgents();
 			const render = (t: TaskState) => {
 				const active = t.stage === "worker" || t.stage === "planner" || t.stage === "judge";
 				// сколько этап идёт — главный вопрос при «что там моя задача», и он же
@@ -743,6 +790,10 @@ export default function commander(pi: ExtensionAPI) {
 				const sl = sliceRows(t, Date.now());
 				if (t.stage === "worker" && t.mode === "sliced" && t.round === 1) for (const r of sl) lines.push(`      ⌄ ${activityLine(r)}`);
 				printed.push(...sl);
+				const extra = supervisorRows(supervised.filter((status) => status.taskId === t.id))
+					.filter((row) => !printed.some((printedRow) => printedRow.who === row.who));
+				if (extra.length) lines.push(...extra.map((row) => `      ⌄ ${activityLine(row)}`));
+				printed.push(...extra);
 				const actNote = staleDoneNote(t.stage, noteRows(cwd, t, Date.now(), printed));
 				if (actNote) lines.push(actNote);
 				if (t.notes) lines.push(`notes: ${t.notes}`);
@@ -787,7 +838,7 @@ export default function commander(pi: ExtensionAPI) {
 		parameters: Type.Object({
 			name: Type.String({ description: "Имя агента" }),
 			role: Type.String({ description: "Роль: worker | planner | judge" }),
-			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc")], { description: "default: tmux, если дан pane, иначе tmux-split (плитка в окне conductor'а — агенты и их подагенты видны); tmux-auto = отдельное окно" })),
+			kind: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("tmux-auto"), Type.Literal("tmux-split"), Type.Literal("rpc"), Type.Literal("headless")], { description: "default: tmux, если дан pane, иначе tmux-split (плитка в окне conductor'а — агенты и их подагенты видны); tmux-auto = отдельное окно" })),
 			pane: Type.Optional(Type.String({ description: "tmux-панель, например %12" })),
 			model: Type.Optional(Type.String({ description: "модель (kind=rpc)" })),
 			cwd: Type.Optional(Type.String({ description: "рабочий каталог агента (kind=rpc и tmux-auto/split; default: каталог проекта conductor'а). Без него панель наследует каталог панели conductor'а." })),
@@ -799,6 +850,7 @@ export default function commander(pi: ExtensionAPI) {
 			if (!ROLES.includes(role)) return text(`Неизвестная роль «${p.role}». Допустимо: ${ROLES.join(", ")}.`);
 			if (!agentNameOk(p.name)) return text(`Имя «${p.name}» не годится: слэши и «.»/«..» запрещены — из имени собирается каталог сессий агента.`);
 			const kind = p.kind ?? (p.pane ? "tmux" : "tmux-split");
+			if (kind === "headless") return text("headless is one-shot; use rpc or tmux for persistent pipeline agents");
 			let surface: Agent["surface"];
 			// bootstrap-строка одна на все kind (раньше была продублирована в двух местах)
 			const proto = ensureProtocol(cwd);
@@ -807,19 +859,19 @@ export default function commander(pi: ExtensionAPI) {
 				if (!p.pane) return text("Для kind=tmux нужен pane (например %12).");
 				if (!tmuxAlive(p.pane)) return text(`Панель ${p.pane} не найдена или pi в ней не запущен (tmux list-panes: проверь номер).`); // после пробки живости: оболочка в панели — тоже сюда
 				// перезапись rpc-регистрации tmux-панелью: процесс-сирота держит занятость невидимо
-				dropRpc(p.name);
-				surface = { kind: "tmux", target: p.pane };
+				await dropRpc(p.name, cwd);
+				surface = { kind: "tmux", target: p.pane, model: p.model };
 			} else if (kind === "tmux-auto" || kind === "tmux-split") {
 				const source = process.env.TMUX_PANE;
 				if (!source) return text("tmux-auto/split: pi не запущен внутри tmux (нет $TMUX_PANE). Возьми kind=tmux (свою панель) или kind=rpc.");
-				dropRpc(p.name);
+				await dropRpc(p.name, cwd);
 				try {
 					// каталог сессий панели — до старта pi: watchdog читает его логи tool-вызовов
 					const sessionDir = panelSessionDir(cwd, p.name);
 					fs.mkdirSync(sessionDir, { recursive: true });
 					const cmd = piPanelCmd({ cwd: p.cwd ?? cwd, sessionDir, yolo: p.yolo, agent: p.name });
 					const pane = kind === "tmux-auto" ? createWindow(source, p.name, cmd) : createPane(source, cmd);
-					surface = { kind: "tmux", target: pane };
+					surface = { kind: "tmux", target: pane, model: p.model };
 					// boot — send-keys'ом после готовности TUI (argv pi роняет, см. sendBoot),
 					// до записи в реестр: иначе «Bootstrap отправлен» при ещё не доставленном boot
 					await sendBoot(pane, boot);
@@ -827,23 +879,20 @@ export default function commander(pi: ExtensionAPI) {
 					return text(`Не удалось открыть окно/панель: ${(e as Error).message}`);
 				}
 			} else {
-				// один путь подъёма rpc-процесса — ensureRpc (session-dir, resume, lazy-рестарт)
 				surface = { kind: "rpc", model: p.model, cwd: p.cwd ?? cwd };
+				const rpcAgent: Agent = { name: p.name, role, surface, registeredAt: null };
 				try {
-					dropRpc(p.name);
-					ensureRpc({ name: p.name, role, surface, registeredAt: null }, cwd);
+					await dropRpc(p.name, cwd);
+					await ensureRpc(rpcAgent, cwd);
+					surface = rpcAgent.surface;
 				} catch (e) {
-					return text(`Не удалось поднять rpc-процесс: ${(e as Error).message}. Проверь, что \`pi\` в PATH.`);
+					return text(`rpc-процесс не поднялся: ${(e as Error).message}. Проверь, что \`pi\` в PATH.`);
 				}
-				// spawn-ошибка (нет pi в PATH / нет cwd) приходит асинхронно ('error' на
-				// child): без проверки регистрация завершалась успехом при мёртвом процессе.
-				// Короткий опрос ловит быстрые отказы; живой, хоть и ещё не готовый,
-				// процесс остаётся alive (alive=false ставит только exit/error).
 				for (let k = 0; k < 6; k++) {
-					const spawned = rpcAgents.get(p.name);
-					if (spawned && (!spawned.alive || spawned.lastError)) {
-						dropRpc(p.name);
-						return text(`rpc-процесс не поднялся${spawned.lastError ? `: ${spawned.lastError}` : ""}. Проверь, что \`pi\` в PATH.`);
+					const error = supervisorFor(cwd).agentError(rpcAgent);
+					if (!alive(rpcAgent) || error) {
+						await dropRpc(rpcAgent, cwd);
+						return text(`rpc-процесс не поднялся${error ? `: ${error}` : ""}. Проверь, что \`pi\` в PATH.`);
 					}
 					await new Promise((r) => setTimeout(r, 50));
 				}
@@ -855,7 +904,7 @@ export default function commander(pi: ExtensionAPI) {
 			saveRegistry(cwd, reg);
 			// tmux-auto/split: boot доставлен sendBoot до записи в реестр (см. выше)
 			if (kind === "tmux") sendLine(p.pane!, boot);
-			else if (kind === "rpc") rpcAgents.get(p.name)?.prompt(boot);
+			else if (kind === "rpc") await sendTo(agent, boot, cwd);
 			return text(`Зарегистрирован: ${p.name} (${role}, ${surfaceStr(agent)}). Bootstrap отправлен — проверь ответ «готов».`);
 		},
 		renderCall(args, theme) {
@@ -873,6 +922,7 @@ export default function commander(pi: ExtensionAPI) {
 		async execute(_id, _p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
 			const reg = loadRegistry(cwd);
+			const supervised = await supervisorFor(cwd).listAgents();
 			// человек видит, кто держит проект, не гадая, из какого окна смотреть; pid — из файла, виден и мёртвый владелец до захвата
 			const lines: string[] = [];
 			const own = conductorOwner(cwd);
@@ -881,7 +931,7 @@ export default function commander(pi: ExtensionAPI) {
 				: own.pid === process.pid
 					? `conductor: ${own.pid} (эта сессия)`
 					: `conductor: ${own.pid} (не эта сессия — очередь отсюда не тикает)`);
-			if (!reg.agents.length) return text([...lines, "Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]"].join("\n"));
+			if (!reg.agents.length && supervised.length === 0) return text([...lines, "Никто не зарегистрирован. pipeline_register name=... role=... [pane=... | kind=rpc]"].join("\n"));
 			const all = taskHistory(cwd); // один обход каталога на вызов
 			const busy = busyFrom(all);
 			lines.push(...reg.agents.flatMap((a) => {
@@ -899,6 +949,11 @@ export default function commander(pi: ExtensionAPI) {
 					...activityBlock(agentRows(cwd, a, Date.now(), false, snap)),
 				];
 			}));
+			const known = new Set(reg.agents.map((a) => a.name));
+			const extra = supervisorRows(supervised).filter((row) => !known.has(row.who));
+			if (extra.length) lines.push(...extra.map((row) => `  ${activityLine(row)}`));
+			const count = (transport: string) => supervised.filter((item) => item.transport === transport).length;
+			lines.push(`supervisor: ${supervised.length} instances (rpc=${count("rpc")}, tmux=${count("tmux")}, headless=${count("headless")})`);
 			const active = all.filter(isActive);
 			lines.push(active.length ? `активные: ${active.map((t) => `${t.id} [${t.stage}] R${t.round}`).join(", ")}` : "активных задач нет");
 			return text(lines.join("\n"));
@@ -947,7 +1002,7 @@ export default function commander(pi: ExtensionAPI) {
 						}
 					}
 				}
-				if (a.surface.kind === "rpc") dropRpc(a.name);
+				await dropRpc(a, cwd);
 				// счётчик мёртвых проб этой панели больше не нужен: id панели после рестарта
 				// tmux-сервера может достаться другой, а старый streak≥2 выдал бы её мёртвой
 				if (a.surface.kind === "tmux") deadStreaks.delete(a.surface.target);
@@ -975,7 +1030,7 @@ export default function commander(pi: ExtensionAPI) {
 			const cwd = rootOf(ctx.cwd);
 			const a = loadRegistry(cwd).agents.find((x) => x.name === p.name);
 			if (!a) return text(`Агент «${p.name}» не найден в реестре.`);
-			if (a.surface.kind === "rpc") ensureRpc(a, cwd);
+			if (a.surface.kind === "rpc") await ensureRpc(a, cwd);
 			if (!alive(a)) return text(`Агент ${p.name}: не жив.`);
 			await sendTo(a, p.message, cwd);
 			return text(`Отправлено в ${p.name} (${surfaceStr(a)}).`);
@@ -994,6 +1049,7 @@ export default function commander(pi: ExtensionAPI) {
 			task: Type.String({ description: "id активной задачи (T-...)" }),
 			role: Type.String({ description: "имя роли подагента из worker_roles.md (йдёт в имя агента, файлы заявки и ветку)" }),
 			prompt: Type.String({ description: "Задание подагенту: контекст, файлы, ожидаемый результат" }),
+			transport: Type.Optional(Type.Union([Type.Literal("tmux"), Type.Literal("headless")], { description: "tmux — видимая панель; headless — одноразовый процесс без tmux" })),
 		}),
 		async execute(_id, p, _signal, _u, ctx) {
 			const cwd = rootOf(ctx.cwd);
@@ -1012,6 +1068,7 @@ export default function commander(pi: ExtensionAPI) {
 				v: 1,
 				role: p.role,
 				prompt: p.prompt,
+				...(p.transport ? { transport: p.transport } : {}),
 				at: new Date().toISOString(),
 				// pane — под неё conductor режет split; parent — имя вызывающего из PI_CMDER_AGENT панели
 				...(process.env.TMUX_PANE ? { pane: process.env.TMUX_PANE } : {}),
@@ -1021,6 +1078,7 @@ export default function commander(pi: ExtensionAPI) {
 			const resp = await waitSpawnResp(path.join(spawnDir, `${p.role}.resp.json`), lim.pollMs, lim.timeoutMs);
 			if (!resp) return text(`Conductor не взял заявку за ${Math.max(1, Math.round(lim.timeoutMs / 1000))} с — открой сессию conductor'а (pipeline_agents: «conductor: …»); очередь без держателя лока стоит осознанно.`);
 			if (resp.error) return text(`pipeline_spawn: ${resp.error}`);
+			if (resp.transport === "headless") return text(`Подагент ${spawnName(t.id, p.role)} запущен headless (id ${resp.instanceId ?? resp.pane ?? "?"}), сессия ${resp.sessionFile ?? "неизвестна"}. Это одноразовая задача; результат и диагностика остаются в session/artifacts.`);
 			return text(`Панель ${resp.pane}, ветка ${spawnBranch(t.id, p.role)}: подагент ${spawnName(t.id, p.role)} зарегистрирован. Смерть панели — conductor эскалирует задачу с его именем; после задачи панель, запись и слитая ветка уберутся.`);
 		},
 		renderCall(args, theme) {

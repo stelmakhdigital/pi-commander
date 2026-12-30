@@ -11,7 +11,7 @@ export function tmux(...args: string[]): string {
  */
 export function sendLine(pane: string, line: string): void {
 	tmux("send-keys", "-t", pane, "-l", line.replace(/\n/g, " "));
-	tmux("send-keys", "-t", pane, "Enter");
+	tmux("send-keys", "-t", pane, "C-m");
 }
 
 /** Имена оболочек в pane_current_command: панель с оболочкой вместо pi = агент мёртв.

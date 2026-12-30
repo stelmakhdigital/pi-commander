@@ -17,15 +17,16 @@ import {
 surfaceStr,
 } from "./state.ts";
 
-/** Транспортный пул проводника (в index.ts — обёртка над tmux + RpcAgent-картой). */
+/** Транспортный пул проводника (tmux + общий supervisor для RPC). */
 export interface AgentPool {
-	/** подготовить агента к проверке живости/отправке (для rpc — lazy auto-respawn) */
-	ensure(a: Agent, cwd: string): void;
+	/** подготовить агента к проверке живости/отправке */
+	ensure(a: Agent, cwd: string): unknown;
 	alive(a: Agent): boolean;
-	sendTo(a: Agent, line: string, cwd: string): void;
+	sendTo(a: Agent, line: string, cwd: string): unknown;
 	/** slice-воркер в worktree (слайсы conductor поднимает сам) */
-	spawnSliceWorker(task: TaskState, s: Slice, wt: string, model?: string): Promise<Agent>;
-	killAgent(a: Agent): void;
+	spawnSliceWorker(task: TaskState, s: Slice, wt: string, model?: string, transport?: "rpc" | "tmux"): Promise<Agent>;
+	waitForBootstrap?(a: Agent): Promise<void>;
+	killAgent(a: Agent): unknown;
 	/** последняя ошибка транспорта агента (rpc: `response.success === false`); tmux — null */
 	agentError?(a: Agent): string | null;
 	/** хвост экрана агента (tmux: capture-pane); rpc / панель не снялась — null */
@@ -35,14 +36,14 @@ export interface AgentPool {
 	activityNote?(t: TaskState): string | null;
 }
 
-export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: string; planner?: string; judge?: string }): { agents: Agent[]; problems: string[] } {
+export async function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: string; planner?: string; judge?: string }): Promise<{ agents: Agent[]; problems: string[] }> {
 	const reg = loadRegistry(cwd);
 	const problems: string[] = [];
 	const agents: Agent[] = [];
 	for (const r of ROLES) {
 		const name = sel?.[r];
 		const a = name ? reg.agents.find((x) => x.name === name) : reg.agents.find((x) => x.role === r);
-		if (a && a.surface.kind === "rpc") pool.ensure(a, cwd);
+		if (a && a.surface.kind === "rpc") await pool.ensure(a, cwd);
 		if (!a) {
 			problems.push(name ? `агент «${name}» не найден в реестре (роль ${r})` : `нет агента с ролью ${r} (pipeline_register)`);
 			continue;
@@ -51,6 +52,7 @@ export function resolveAgents(pool: AgentPool, cwd: string, sel?: { worker?: str
 			problems.push(`агент ${a.name} (${r}, ${surfaceStr(a)}): не жив`);
 			continue;
 		}
+		if ((a.surface.kind === "rpc" || a.surface.kind === "tmux") && a.surface.instanceId) await pool.waitForBootstrap?.(a);
 		agents.push(a);
 	}
 	// один агент на несколько ролей: planner и judge работают параллельно и смешали
@@ -98,8 +100,9 @@ export function makeDeps(task: TaskState, agents: Agent[], pool: AgentPool, noti
 		notify,
 		spawnSliceWorker: async (_t, s: Slice, wt: string) => {
 			const worker = agents.find((a) => a.role === "worker");
-			const model = worker && worker.surface.kind === "rpc" ? worker.surface.model : undefined;
-			return pool.spawnSliceWorker(task, s, wt, model);
+			const model = worker?.surface.model;
+			const transport = worker?.surface.kind === "tmux" ? "tmux" : "rpc";
+			return pool.spawnSliceWorker(task, s, wt, model, transport);
 		},
 		killAgent: (a) => pool.killAgent(a),
 		agentError: (a) => pool.agentError?.(a) ?? null,
@@ -124,7 +127,7 @@ export interface SchedulerDeps {
 }
 
 /** Один проход очереди: queued-задача стартует, когда её набор агентов свободен (FIFO). */
-export function tickQueue(d: SchedulerDeps): void {
+export async function tickQueue(d: SchedulerDeps): Promise<void> {
 	try {
 		// один обход каталога на тик (раньше — по одному на каждую queued-задачу);
 		// tasks извне — снимок тика, общий с обработкой spawn-заявок
@@ -139,15 +142,15 @@ export function tickQueue(d: SchedulerDeps): void {
 		}
 		for (const t of all.filter((x) => x.stage === "queued")) {
 			if (d.launched.has(t.dir)) continue;
-			const { agents, problems } = resolveAgents(d.pool, d.cwd, t.agents);
+			const { agents, problems } = await resolveAgents(d.pool, d.cwd, t.agents);
 			if (problems.length) {
 				d.escalate(t, `очередь: ${problems.join("; ")}`);
 				continue;
 			}
 			if (t.mode === "sliced") {
 				const w = agents.find((a) => a.role === "worker");
-				if (!w || w.surface.kind !== "rpc") {
-					d.escalate(t, "очередь: sliced-задача требует rpc-воркера");
+				if (!w || (w.surface.kind !== "rpc" && w.surface.kind !== "tmux")) {
+					d.escalate(t, "очередь: sliced-задача требует rpc- или tmux-воркера");
 					continue;
 				}
 			}

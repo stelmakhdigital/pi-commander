@@ -79,7 +79,7 @@ const orphanA = newPane(), orphanB = newPane();
 const livePane = newPane(["sleep", "300"]);
 const watchedPane = newPane(), foreignPane = newPane(), youngPane = newPane(), nullRegPane = newPane();
 for (const [p, txt] of [[orphanA, "TAIL_A_MARKER"], [orphanB, "TAIL_B_MARKER"]]) {
-  T("send-keys", "-t", p, "-l", "echo " + txt); T("send-keys", "-t", p, "Enter");
+  T("send-keys", "-t", p, "-l", "echo " + txt); T("send-keys", "-t", p, "C-m");
 }
 const markerShown = poll(() => /TAIL_A_MARKER/.test(capturePane(orphanA)) && /TAIL_B_MARKER/.test(capturePane(orphanB)), 5000);
 

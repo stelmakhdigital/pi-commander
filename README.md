@@ -8,7 +8,8 @@ pi-пакет: связывает **зарегистрированные дол�
   - `tmux` — твоя уже запущенная pi-сессия в tmux-пане (conductor пишет `send-keys`); живость — по процессу в панели (`pane_dead` + `pane_current_command`): оболочка вместо pi = агент мёртв; нестандартные оболочки дополняются env `PI_CMDER_SHELLS` (через запятую);
   - `tmux-auto` — conductor сам открывает отдельное tmux-окно с `pi` (имя окна = имя агента; bootstrap улетает стартовым промптом, без гонок таймингов); агент виден, переживает рестарт conductor'а;
   - `tmux-split` — как `tmux-auto`, но плитка (split-панель) в окне conductor'а: все агенты видны сразу, без переключений вкладок (~¼ экрана на агента);
-  - `rpc` — `pi --mode rpc`, дочерний процесс conductor'а (JSONL-протокол).
+  - `rpc` — `pi --mode rpc`, дочерний процесс conductor'а (JSONL-протокол);
+  - **общий супервизор** — `pi-extensions/subagents` Provides `rpc`, persistent `tmux` и one-shot `headless`; Commander выбирает transport через `kind`/`transport`.
 - **Conductor** — это расширение в твоей основной pi-сессии. Детерминированный TS state machine, без LLM. Для tmux — одна строка-указатель на brief-файл (многострочный ввод ломал бы TUI); для RPC — prompt по JSONL.
 - **Сигнал готовности** этапа = done-файл на диске (часть протокола, а не транспорта) + валидный артефакт.
 - **Mid-round Q&A**: worker застрял без решения архитектора → `round-N/ask-worker.md` → conductor ретранслирует planner'у → `answers-<k>.md` → worker продолжает. Лимит 3 Q&A/этап (против зацикливания).
@@ -16,7 +17,7 @@ pi-пакет: связывает **зарегистрированные дол�
 - **Параллельность, три уровня:**
   1. *Внутри раунда* — planner и judge работают одновременно.
   2. *Между задачами* — занятые агенты? Задача стоит в очереди (`stage=queued`) и стартует автоматически (FIFO). У каждой задачи свой набор агентов.
-  3. *Внутри задачи (slices)* — `pipeline_run(spec, slices=N)`: planner дробит spec на 2..N слайсов, под каждый conductor поднимает отдельного rpc-воркера в git worktree, затем merge и оценка итогового diff. Раунды 2+ — обычный worker. Нужно: git, чистое дерево (`.pi/` не считается), rpc-воркер; merge-конфликт — эскалация (worktrees остаются).
+  3. *Внутри задачи (slices)* — `pipeline_run(spec, slices=N)`: planner дробит spec на 2..N слайсов, под каждый conductor поднимает отдельного rpc- или tmux-воркера в git worktree, затем merge и оценка итогового diff. Раунды 2+ — обычный worker. Нужно: git, чистое дерево (`.pi/` не считается), rpc- или tmux-воркер; merge-конфликт — эскалация (worktrees остаются).
 ```
 Ты ── pipeline_run(spec, agents?, slices?) ──► CONDUCTOR (extension, state machine)
                                         │ round N: worker → (planner ∥ judge)
@@ -37,6 +38,8 @@ pi-пакет: связывает **зарегистрированные дол�
 ```
 
 (локально: `{ "source": "file:/path/to/commander" }`)
+
+`pi-commander` declares `pi-extensions` as a dependency for the shared supervisor. Persistent pipeline agents use `rpc` or `tmux`; `headless` is only a one-shot `pipeline_spawn` task.
 
 ## Быстрый старт (5 минут)
 
@@ -129,8 +132,8 @@ Conductor вызовет `pipeline_template name=basic` и скопирует в
 | `pipeline_template` | шаблоны нового проекта: список (без name) или копирование файлов шаблона `templates/<name>/` в корень проекта (только пока нет `task.md`) |
 | `pipeline_status` | задачи: активные (стадия + сколько минут в этапе, раунд, вердикты, артефакты) + очередь (из-за какого агента стоит) + последние завершённые; под этапом — кто что исполняет прямо сейчас: актёр, его подагенты (`⌄`), возраст данных и `⚠ после завершения активен` (источник — снапшоты расширения subagents и логи rpc-агентов, поэтому голые `tmux split-window` подагенты не видны; pane- и headless-дети расширения пишут снапшоты одинаково (subagents v4), headless видны так же; про основной tmux-worker нотка молчит — хвост экрана без отметки времени, его строку смотри в самом статусе) |
 | `pipeline_register` | агент (по умолчанию — tmux-split, видимая плитка в окне conductor'а; pane/RPC — явно) + роль в реестр + bootstrap |
-| `pipeline_spawn` | подагент из сессии worker'а: `task=<T-id>` `role=<роль>` `prompt=<задача+контекст>` — conductor откроет видимую панель под панелью вызвавшего worker'а и зарегистрирует её (`<role>~<T-id>`, ветка `agent/<T-id>/<role>`); после завершения задачи убирает панель, реестровую запись и слитую ветку (неслитую оставит) |
-| `pipeline_agents` | реестр + живость + занятость в задачах |
+| `pipeline_spawn` | подагент из сессии worker'а: `task=<T-id>` `role=<роль>` `prompt=<задача+контекст>` `transport=tmux|headless` — conductor через общий супервизор открывает панель или одноразовый headless-процесс и регистрирует instance; после завершения задачи убирает панель/запись и слитую ветку (неслитую оставит) |
+| `pipeline_agents` | реестр + живость + занятость + unified supervisor inventory: количество и состояние rpc/tmux/headless instances |
 | `pipeline_remove` | удалить агента из реестра: `name` / всех мёртвых `dead=true` / занятого `force` (его задача остановится); rpc-процесс убивается. Спящий rpc (записан в реестре, но не поднят этим процессом conductor'а — поднимется по требованию) `dead=true` не трогает и называет в ответе |
 | `pipeline_send` | сообщение агенту (ad-hoc/отладка) |
 | `pipeline_abort` | остановить задачу (id) или все активные |
@@ -164,7 +167,7 @@ Watchdog тикает каждые `tickMs` (30 с, env `PI_CMDER_TICK_MS`) и �
 | Каталог состояния исчез (`git reset --hard` по установочному каталогу пакета) | watchdog замечает пропажу каталога задачи и сообщает один раз | `[commander] watchdog: состояние pipeline потеряно …` с подсказкой задать абсолютный `PI_PIPELINE_DIR` (см. Layout); задачу перезапустить |
 
 ## Рестарты conductor'а
-- **RPC-агенты**: lazy auto-respawn — при первом обращении мёртвый агент из реестра поднимается заново: `--session-dir` изолирован на агента, `--continue` — агент помнит прошлые задачи. Без перерегистрации.
+- **RPC-агенты**: dead record может быть перезапущен с изолированным `--session-dir`; живой record после перезапуска supervisor требует явного `resume`/перерегистрации, чтобы не поднять второй процесс.
 - **Задачи в очереди** переживают рестарт: планировщик запустит их, когда агенты будут готовы.
 - **Задачи, застрявшие в активной стадии** при рестарте: автоматически `escalated: conductor перезапустился` (state.json жив — перезапусти или доделай руками; sliced-worktrees остаются на диске — `git worktree list` / `remove`).
 - **tmux/tmux-auto панели**: живы, пока жив tmux-сервер; registry хранит pane id.
@@ -174,7 +177,7 @@ Watchdog тикает каждые `tickMs` (30 с, env `PI_CMDER_TICK_MS`) и �
 
 Состояние живёт в `<проект>/.pi/pipeline`. Абсолютный `PI_PIPELINE_DIR` уносит его наружу (внутри — подкаталог на проект: имя + sha1 пути, два проекта на одну переменную не едят друг у друга задачи). Это нужно, когда проект является установочным каталогом пакета pi: обновление пакетов делает `git fetch` + `reset --hard` и чистит untracked — вместе с `.pi/` стираются посреди прогона реестр, задачи и логи сессий агентов, а проводник остаётся без глаз. Такую потерю он сообщает один раз (`watchdog: состояние pipeline потеряно …`) и молчит дальше, пока не появятся наблюдаемые задачи; относительное значение переменной игнорируется (иначе разные проекты дали бы разные корни).
 
-`.pi/pipeline/` — `registry.json`, `PROTOCOL.md`, `<T-id>/{spec.md, state.json, round-N/{brief-*, *report/decision/verdict, ask-worker-*, answers-*, done-*}}`, в sliced-режиме ещё `<T-id>/worktrees/<slice>` (чистятся по pass и abort; при merge-конфликте остаются для ручного разрешения) и `round-1/slice-<k>/…`; каталоги сессий агентов: `rpc/<name>/sessions` (rpc) и `agents/<name>/sessions` (панели, поднятые conductor'ом — watchdog читает их логи).
+`.pi/pipeline/` — `registry.json`, `PROTOCOL.md`, `<T-id>/{spec.md, state.json, round-N/{brief-*, *report/decision/verdict, ask-worker-*, answers-*, done-*}}`, в sliced-режиме ещё `<T-id>/worktrees/<slice>` (чистятся по pass и abort; при merge-конфликте остаются для ручного разрешения) и `round-1/slice-<k>/…`; каталоги сессий агентов: `rpc/<name>/sessions` (rpc) и `agents/<name>/sessions` (панели, поднятые conductor'ом — watchdog читает их логи). Общий супервизор хранит per-instance records в `<project>/.pi/subagents/instances/`.
 
 ## Тесты и CI
 
@@ -185,6 +188,6 @@ Watchdog тикает каждые `tickMs` (30 с, env `PI_CMDER_TICK_MS`) и �
 ## Ограничения (v1)
 
 - Одна роль в задаче — один агент; параллельность — через очередь, разные наборы и slices.
-- Slices: round 1 — fan-out в worktrees (только rpc-воркеры); раунды 2+ — обычный один worker. Слайсы дробит planner — качество fan-out = качество `slices.json` (конфликтующие scope = merge-эскалация).
+- Slices: round 1 — fan-out в worktrees (rpc- или tmux-воркеры); раунды 2+ — обычный один worker. Слайсы дробит planner — качество fan-out = качество `slices.json` (конфликтующие scope = merge-эскалация).
 - Q&A только worker→planner (mid-round); у planner/judge вопросы — end-of-round через артефакты.
 - RPC-агент при respawn продолжает свою последнюю сессию (--continue в его session-dir). Если «память» вредна — перерегистрируй с новым именем (чистый session-dir).

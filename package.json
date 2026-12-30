@@ -1,6 +1,6 @@
 {
 	"name": "commander",
-	"version": "0.11.4",
+	"version": "0.12.0",
 	"description": "pi-пакет: связывает зарегистрированные долгоживущие pi-агенты (tmux-панели и RPC-процессы) в цепочку worker→planner→judge с loop по вердикту судьи, mid-round Q&A, очередью задач и fan-out в git worktrees (slices), шаблонами инициализации проекта (templates/) и живым обзором активности агентов и их подагентов",
 	"keywords": [
 		"pi-package"
@@ -10,6 +10,9 @@
 	"scripts": {
 		"typecheck": "tsc --noEmit",
 		"test": "npm run typecheck && node -e \"import('jiti').then(async m => { const j = m.default(import.meta.url, { interopDefault: false }); await j.import('./test/run.ts'); })\""
+	},
+	"dependencies": {
+		"pi-extensions": "github:stelmakhdigital/pi-extensions#v0.10.0"
 	},
 	"peerDependencies": {
 		"@earendil-works/pi-coding-agent": "*",

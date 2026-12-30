@@ -18,9 +18,17 @@ export type Role = "worker" | "planner" | "judge";
 export const ROLES: Role[] = ["worker", "planner", "judge"];
 
 /** Где живёт агент: tmux-панель (чужая живая сессия) или RPC-процесс под управлением conductor'а. */
+type SurfaceMetadata = {
+	model?: string;
+	instanceId?: string;
+	sessionDir?: string;
+	sessionFile?: string;
+	pid?: number;
+};
 export type Surface =
-	| { kind: "tmux"; target: string }
-	| { kind: "rpc"; model?: string; cwd?: string };
+	| ({ kind: "tmux"; target: string } & SurfaceMetadata)
+	| ({ kind: "rpc"; model?: string; cwd?: string } & SurfaceMetadata)
+	| ({ kind: "headless"; cwd?: string } & SurfaceMetadata);
 
 export interface Agent {
 	name: string;
@@ -116,7 +124,11 @@ export function PIPELINE_DIR(cwd: string): string {
 export const panelSessionDir = (cwd: string, name: string) => path.join(PIPELINE_DIR(cwd), "agents", name, "sessions");
 
 /** Человекочитаемое описание транспорта агента. */
-export const surfaceStr = (a: Agent) => (a.surface.kind === "tmux" ? `tmux ${a.surface.target}` : `rpc${a.surface.model ? ` ${a.surface.model}` : ""}`);
+export const surfaceStr = (a: Agent) => a.surface.kind === "tmux"
+	? `tmux ${a.surface.target}`
+	: a.surface.kind === "headless"
+		? `headless${a.surface.pid ? ` pid=${a.surface.pid}` : ""}`
+		: `rpc${a.surface.model ? ` ${a.surface.model}` : ""}`;
 
 export const STATE_FILE = "state.json";
 /** Файл-маркер abort: pipeline_abort пишет его, крутящийся runTask видит (in-memory stage не обновляется). */
@@ -381,13 +393,13 @@ async function waitForVerdict(file: string, w: WaitDeps): Promise<{ v: { verdict
 
 export interface LoopDeps {
 	agents: Agent[];
-	sendTo: (agent: Agent, line: string) => void | Promise<void>;
+	sendTo: (agent: Agent, line: string) => unknown;
 	alive: (agent: Agent) => boolean;
 	notify: (text: string) => void;
 	/** Sliced-режим: conductor создал worktree (wt) — подними под него worker'а и верни Agent. */
 	spawnSliceWorker?: (task: TaskState, slice: Slice, wt: string) => Promise<Agent>;
 	/** Убить временного (slice) агента по завершении задачи. */
-	killAgent?: (a: Agent) => void;
+	killAgent?: (a: Agent) => unknown;
 	/** Последняя ошибка транспорта агента (rpc: `response.success === false`); tmux — null. */
 	agentError?: (a: Agent) => string | null;
 	/** Хвост экрана агента (tmux: capture-pane); rpc / панель не снялась — null. Нужен
@@ -554,12 +566,12 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 	// Кто сейчас «на бриф» — для catch внизу: внешняя ошибка (sendTo на мёртвом rpc,
 	// fs, баг хука) эскалирует с его хвостом экрана, а не безымянно «внутренняя ошибка».
 	let current: Agent | undefined;
-	const sendStage = (agent: Agent, rd: string, briefName: string, content: string) => {
+	const sendStage = async (agent: Agent, rd: string, briefName: string, content: string): Promise<void> => {
 		const bf = path.join(rd, briefName);
 		fs.mkdirSync(rd, { recursive: true });
 		atomicWrite(bf, content);
 		current = agent;
-		sendTo(agent, `[pipeline ${task.id} R${task.round} → ${agent.role}] Прочитай ${bf} и выполни, включая финальный шаг.`);
+		await sendTo(agent, `[pipeline ${task.id} R${task.round} → ${agent.role}] Прочитай ${bf} и выполни, включая финальный шаг.`);
 	};
 
 	/** Planner: ревью + R-требования к следующему раунду. Не зависит от judge — параллельно. */
@@ -568,7 +580,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		if (!agent) return { ok: false, reason: "no-planner" };
 		if (!alive(agent)) return { ok: false, reason: "dead" };
 		const rd = rdOf(task.round);
-		sendStage(agent, rd, "brief-planner.md", buildBrief(task, "planner"));
+		await sendStage(agent, rd, "brief-planner.md", buildBrief(task, "planner"));
 		const r = await waitWhileAlive(() => fs.existsSync(path.join(rd, "done-planner")), waitDeps(agent, `${task.id} planner ${agent.name}`));
 		return { ok: r === "ok", reason: r };
 	};
@@ -579,7 +591,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		if (!agent) return { fail: "нет агента с ролью judge в наборе задачи" };
 		if (!alive(agent)) return { fail: `агент ${agent.name} (judge): мёртв` };
 		const rd = rdOf(task.round);
-		sendStage(agent, rd, "brief-judge.md", buildBrief(task, "judge"));
+		await sendStage(agent, rd, "brief-judge.md", buildBrief(task, "judge"));
 		const wv = waitDeps(agent, `${task.id} judge ${agent.name}`);
 		const r = await waitWhileAlive(() => fs.existsSync(path.join(rd, "done-judge")), wv);
 		if (r !== "ok") return { fail: r === "aborted" ? "aborted" : r === "agent-error" ? agentErrText(agent, "judge") : `агент ${agent.name} (judge): мёртв` };
@@ -612,7 +624,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				if (!alive(planner)) return escalate(`агент ${planner.name} (planner): мёртв`, planner);
 				if (!deps.spawnSliceWorker) return escalate("sliced-режим: нет транспорта для slice-воркеров (нужен rpc)");
 				const spawnSlice = deps.spawnSliceWorker;
-				sendStage(planner, rd, "brief-decompose.md", buildDecomposeBrief(task));
+				await sendStage(planner, rd, "brief-decompose.md", buildDecomposeBrief(task));
 				const sf = path.join(rd, "slices.json");
 				const maxS = task.slice_count ?? 6;
 				const dr = await waitWhileAlive(() => parseSlices(sf, maxS) !== null, waitDeps(planner, `${task.id} decompose ${planner.name}`));
@@ -639,7 +651,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 						const agent = await spawnSlice(task, s, wt);
 						sliceAgents.push(agent);
 						const srd = path.join(rd, `slice-${k + 1}`);
-						sendStage(agent, srd, "brief-slice.md", buildSliceBrief(task, s, srd, wt));
+						await sendStage(agent, srd, "brief-slice.md", buildSliceBrief(task, s, srd, wt));
 						const w = await waitForStage(task, srd, deps, agent);
 						return { s, ok: w.ok, fail: w.ok ? undefined : stageFailText(agent, agentFor("planner"), w.reason), wt, branch, agent };
 					}),
@@ -668,7 +680,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 				if (!worker) return escalate("нет агента с ролью worker в наборе задачи");
 				if (!alive(worker)) return escalate(`агент ${worker.name} (worker): мёртв`, worker);
 				const rd = rdOf(task.round);
-				sendStage(worker, rd, "brief-worker.md", buildBrief(task, "worker"));
+				await sendStage(worker, rd, "brief-worker.md", buildBrief(task, "worker"));
 				const w = await waitForStage(task, rd, deps, worker);
 				if (!w.ok) {
 					if (w.reason === "aborted") return stopAborted();
@@ -721,7 +733,7 @@ export async function runTask(task: TaskState, deps: LoopDeps): Promise<void> {
 		escalate(`внутренняя ошибка цикла: ${(err as Error)?.message ?? err}`, current);
 		return;
 	} finally {
-		for (const a of sliceAgents) deps.killAgent?.(a);
+		for (const a of sliceAgents) await deps.killAgent?.(a);
 	}
 	// цикл вышел по !aborted(): остановка пользователем (при merge-конфликте —
 	// эскалация, она остаётся для ручного разрешения и сюда не доходит)

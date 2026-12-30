@@ -81,7 +81,7 @@ export function wdConfig(): typeof WD {
 
 export interface WatchdogHooks {
 	alive: (a: Agent) => boolean;
-	sendTo: (a: Agent, line: string) => void;
+	sendTo: (a: Agent, line: string) => unknown;
 	notify: (t: string) => void;
 	/** rpc-актёр: сколько мг назад завершился его turn (null — turn идёт или неизвестно, tmux). */
 	settledAgo: (a: Agent) => number | null;
@@ -405,7 +405,7 @@ export class Watchdog {
 					return;
 				}
 				try {
-					h.sendTo(
+					await h.sendTo(
 						loop.actor,
 						`[pipeline ${t.id} R${t.round} → ${loop.actor.role} ⚠ watchdog] Вижу повторяющиеся действия в логе: ${loop.detail}. Ты, похоже, зациклился: НЕ перечитывай инструкции/файлы повторно — примени уже прочитанное. 1) работа выполнена — создай done-файл; 2) нужно решение — ask-файл; 3) продолжай работу другими действиями. Без реакции задача будет автоматически эскалирована.`,
 					);
@@ -430,7 +430,7 @@ export class Watchdog {
 					return;
 				}
 				try {
-					h.sendTo(stuck.actor, this.nudgeLine(t, stuck.actor, stuck.m, mins, stuck.stopReason ?? true));
+					await h.sendTo(stuck.actor, this.nudgeLine(t, stuck.actor, stuck.m, mins, stuck.stopReason ?? true));
 					w.nudges++;
 					w.lastNudgeAt = now;
 				} catch {}
@@ -440,7 +440,7 @@ export class Watchdog {
 
 		// 3) nudge за отсутствие прогресса
 		if (idle < this.C.nuIdleMs || w.nudges >= this.C.maxNudges || now - w.lastNudgeAt < this.C.nuIntervalMs) return;
-		const sent = this.nudge(t, h, mins);
+		const sent = await this.nudge(t, h, mins);
 		if (sent) {
 			w.nudges++;
 			w.lastNudgeAt = now;
@@ -494,14 +494,14 @@ export class Watchdog {
 	}
 
 	/** Написать кому-то, кто сейчас «должен» продвинуть задачу. true = отправлено ≥1. */
-	private nudge(t: TaskState, h: WatchdogHooks, mins: number): boolean {
+	private async nudge(t: TaskState, h: WatchdogHooks, mins: number): Promise<boolean> {
 		// Mid-round Q&A: ждём именно planner'а (worker в это время честно ждёт ответа).
 		const qa = qaWaiting(t) ? pendingQa(t) : null;
 		if (qa) {
 			const planner = h.plannerOf(t);
 			if (planner && h.alive(planner)) {
 				try {
-					h.sendTo(
+					await h.sendTo(
 						planner,
 						`[pipeline ${t.id} R${t.round} → ${planner.name} ⚠ watchdog] Worker ${mins} мин ждёт твоих ответов: ${qa.ask}. Ответь на каждый вопрос (read-only), запиши в ${qa.answers} и сделай финальный шаг: создать ${qa.done}.`,
 					);
@@ -517,7 +517,7 @@ export class Watchdog {
 			const turn = h.turnAgo?.(t, a);
 			const ended = turn ? (turn.stopReason ?? turn.agoMs > this.C.settledMs) : (h.settledAgo(a) ?? 0) > this.C.settledMs;
 			try {
-				h.sendTo(a, this.nudgeLine(t, a, m, mins, ended));
+				await h.sendTo(a, this.nudgeLine(t, a, m, mins, ended));
 				sent = true;
 			} catch {}
 		}
